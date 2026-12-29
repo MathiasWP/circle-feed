@@ -11,6 +11,9 @@ interface Env {
 
 const COOKIE = 'circle_auth';
 
+/** The app's keys, without the stray spaces that pasting on a phone can add. */
+const keys = (env: Env) => ({ id: env.GITHUB_CLIENT_ID?.trim(), secret: env.GITHUB_CLIENT_SECRET?.trim() });
+
 const base64url = (bytes: Uint8Array) =>
   btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -28,13 +31,14 @@ function redirect(location: string, headers: Record<string, string> = {}) {
 
 /** Sends the visitor to GitHub, remembering a secret so only this browser can finish. */
 async function startSignIn(url: URL, env: Env) {
-  if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) return redirect('/?error=not_configured');
+  const { id, secret } = keys(env);
+  if (!id || !secret) return redirect(`/?error=${id ? 'no_client_secret' : secret ? 'no_client_id' : 'no_keys'}`);
 
   const state = random();
   const verifier = random();
   const github = new URL('https://github.com/login/oauth/authorize');
   github.search = new URLSearchParams({
-    client_id: env.GITHUB_CLIENT_ID,
+    client_id: id,
     redirect_uri: `${url.origin}/`,
     state,
     code_challenge: await sha256(verifier),
@@ -57,18 +61,20 @@ async function finishSignIn(request: Request, url: URL, env: Env) {
     return reply(400, { error: 'This sign-in has expired. Try again.' });
   }
 
-  const answer = await fetch('https://github.com/login/oauth/access_token', {
+  const { id, secret } = keys(env);
+  const result: { access_token?: string } = await fetch('https://github.com/login/oauth/access_token', {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
     body: JSON.stringify({
-      client_id: env.GITHUB_CLIENT_ID,
-      client_secret: env.GITHUB_CLIENT_SECRET,
+      client_id: id,
+      client_secret: secret,
       code: body.code,
       redirect_uri: `${url.origin}/`,
       code_verifier: saved[2],
     }),
-  });
-  const result = (await answer.json().catch(() => ({}))) as { access_token?: string };
+  })
+    .then((answer) => answer.json())
+    .catch(() => ({})); // GitHub is down, or sent something odd
   if (!result.access_token) return reply(502, { error: 'GitHub did not accept this sign-in. Try again.' });
   return reply(200, { token: result.access_token });
 }

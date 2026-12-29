@@ -35,7 +35,7 @@ export interface Signal {
 }
 
 interface Member {
-  person: PersonRecord;
+  key: string;
   isPick: boolean;
   overlap: number;
 }
@@ -47,6 +47,7 @@ export class Store {
   #people = new Map<string, PersonRecord>();
   #repos = new Map<string, Repo>();
   #meta: Meta = { picks: [], lastSync: 0 };
+  #circle: Member[] | null = null; // worked out once, until picks or follows change
 
   constructor(db: Database) {
     this.#db = db;
@@ -59,6 +60,7 @@ export class Store {
     this.#people = new Map(people.map((p) => [p.key, p]));
     this.#repos = new Map(repos.map((r) => [r.id, r]));
     this.#meta = meta ?? { picks: [], lastSync: 0 };
+    this.#circle = null;
   }
 
   async clear() {
@@ -93,11 +95,13 @@ export class Store {
   async setPicks(people: Person[]) {
     const saved = people.map((p) => this.#remember(p));
     this.#meta = { ...this.#meta, picks: [...new Set(saved.map((p) => p.key))].sort() };
+    this.#circle = null;
     await this.#db.save({ people: saved, meta: this.#meta });
   }
 
   /** Your picks, then the people they follow, those followed by most picks first. */
-  #circle(): Member[] {
+  #getCircle(): Member[] {
+    if (this.#circle) return this.#circle;
     const picks = new Set(this.#meta.picks);
     const overlaps = new Map<string, number>();
     for (const pick of this.getPicks()) {
@@ -107,17 +111,16 @@ export class Store {
     }
     const others = [...overlaps]
       .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
-      .flatMap(([key, overlap]) => {
-        const person = this.#people.get(key);
-        return person ? [{ person, isPick: false, overlap }] : [];
-      });
-    return [...this.getPicks().map((person) => ({ person, isPick: true, overlap: 0 })), ...others].slice(0, MAX_PEOPLE);
+      .map(([key, overlap]) => ({ key, isPick: false, overlap }));
+    const nearest = this.getPicks().map(({ key }) => ({ key, isPick: true, overlap: 0 }));
+    this.#circle = [...nearest, ...others].filter((m) => this.#people.has(m.key)).slice(0, MAX_PEOPLE);
+    return this.#circle;
   }
 
   /** How many people are in reach at each "followed by at least N" setting. */
   circleSizes(): { picks: number; byOverlap: number[] } {
     const picks = this.getPicks().length;
-    const others = this.#circle().filter((m) => !m.isPick);
+    const others = this.#getCircle().filter((m) => !m.isPick);
     const byOverlap = Array.from({ length: Math.min(picks, 5) }, (_, i) => others.filter((m) => m.overlap > i).length);
     return { picks, byOverlap };
   }
@@ -128,7 +131,10 @@ export class Store {
 
   /** People to check, most relevant first, so a sync that gets cut short did the useful part. */
   peopleToSync(syncedBefore: number): string[] {
-    return this.#circle().filter((m) => m.person.activitySyncedAt < syncedBefore).map((m) => m.person.login);
+    return this.#getCircle()
+      .map((m) => this.#people.get(m.key)!)
+      .filter((person) => person.activitySyncedAt < syncedBefore)
+      .map((person) => person.login);
   }
 
   async saveFollowing(login: string, result: { total: number; people: Person[] } | null, now: number) {
@@ -145,6 +151,7 @@ export class Store {
         }
       : { ...person, problem: 'GitHub can no longer find this user', followingSyncedAt: now };
     this.#people.set(person.key, updated);
+    this.#circle = null;
     await this.#db.save({ people: [...changed, updated] });
   }
 
@@ -197,14 +204,18 @@ export class Store {
     if (removePeople.length || removeRepos.length) await this.#db.save({ removePeople, removeRepos });
   }
 
+  /** Everything that happened in reach, one person at a time. */
   getSignals(options: { reach: 1 | 2; overlap: number; since: string }): Signal[] {
-    return this.#circle()
-      .filter((m) => m.isPick || (options.reach === 2 && m.overlap >= options.overlap))
-      .flatMap(({ person, isPick, overlap }) =>
-        person.events.flatMap(({ kind, at, detail, repoId }) => {
-          const repo = this.#repos.get(repoId);
-          return repo && at >= options.since ? [{ kind, at, detail, person, isPick, overlap, repo }] : [];
-        }),
-      );
+    const signals: Signal[] = [];
+    for (const { key, isPick, overlap } of this.#getCircle()) {
+      if (!isPick && (options.reach === 1 || overlap < options.overlap)) continue;
+      const person = this.#people.get(key)!;
+      for (const { kind, at, detail, repoId } of person.events) {
+        if (at < options.since) continue;
+        const repo = this.#repos.get(repoId);
+        if (repo) signals.push({ kind, at, detail, person, isPick, overlap, repo });
+      }
+    }
+    return signals;
   }
 }

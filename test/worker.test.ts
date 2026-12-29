@@ -65,7 +65,19 @@ test('a code GitHub refuses gives a clear answer', async () => {
   assert.equal(response.status, 502);
 });
 
-test('without the app keys, sign-in says it is not set up', async () => {
-  const response = await worker.fetch(new Request(`${site}/auth/login`), {});
-  assert.equal(response.headers.get('location'), '/?error=not_configured');
+test('GitHub being unreachable gives a clear answer', async () => {
+  const { cookie, target } = await start();
+  globalThis.fetch = async () => Promise.reject(new Error('down'));
+  const response = await finish({ code: 'x', state: target.searchParams.get('state') }, { origin: site, cookie: cookie.split(';')[0] });
+  assert.equal(response.status, 502);
+});
+
+test('sign-in names the key that is missing, and forgives pasted spaces', async () => {
+  const login = async (keys: Partial<typeof env>) =>
+    (await worker.fetch(new Request(`${site}/auth/login`), keys)).headers.get('location')!;
+  assert.equal(await login({}), '/?error=no_keys');
+  assert.equal(await login({ GITHUB_CLIENT_ID: 'id' }), '/?error=no_client_secret');
+  assert.equal(await login({ GITHUB_CLIENT_SECRET: 's' }), '/?error=no_client_id');
+  const target = new URL(await login({ GITHUB_CLIENT_ID: ' id\n', GITHUB_CLIENT_SECRET: 's ' }));
+  assert.equal(target.searchParams.get('client_id'), 'id');
 });

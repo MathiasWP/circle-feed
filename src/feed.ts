@@ -29,16 +29,41 @@ export interface FeedItem {
   repo: Repo;
   latest: string;
   score: number;
-  people: { login: string; avatarUrl: string; isPick: boolean; kind: EventKind; at: string; detail: string | null }[];
+  signals: Signal[];
 }
 
-function personWeight(signal: Signal): number {
-  return signal.isPick ? WEIGHTS.pick : Math.min(WEIGHTS.maxIndirect, signal.overlap * WEIGHTS.perOverlap);
+export interface FeedPerson {
+  login: string;
+  avatarUrl: string;
+  kind: EventKind;
+  detail: string | null;
 }
 
-function signalWeight(signal: Signal, now: number): number {
-  const ageDays = Math.max(0, now - Date.parse(signal.at)) / DAY;
-  return personWeight(signal) * WEIGHTS.kind[signal.kind] * 0.5 ** (ageDays / WEIGHTS.halfLifeDays);
+function signalWeight({ isPick, overlap, kind, at }: Signal, now: number): number {
+  const person = isPick ? WEIGHTS.pick : Math.min(WEIGHTS.maxIndirect, overlap * WEIGHTS.perOverlap);
+  const ageDays = Math.max(0, now - Date.parse(at)) / DAY;
+  return person * WEIGHTS.kind[kind] * 0.5 ** (ageDays / WEIGHTS.halfLifeDays);
+}
+
+/** One person counts once per repo, by the strongest thing they did. Strongest person first. */
+function strongest(signals: Signal[], now: number) {
+  const byPerson = new Map<string, { signal: Signal; weight: number }>();
+  for (const signal of signals) {
+    const weight = signalWeight(signal, now);
+    const best = byPerson.get(signal.person.login);
+    if (!best || weight > best.weight) byPerson.set(signal.person.login, { signal, weight });
+  }
+  return [...byPerson.values()].sort((a, b) => b.weight - a.weight);
+}
+
+/** Who is behind a repo. Worked out when it is shown, since most of a long feed never is. */
+export function peopleBehind(item: FeedItem, now = Date.now()): FeedPerson[] {
+  return strongest(item.signals, now).map(({ signal: { person, kind, detail } }) => ({
+    login: person.login,
+    avatarUrl: person.avatarUrl,
+    kind,
+    detail,
+  }));
 }
 
 export function buildFeed(signals: Signal[], options: FeedOptions, now = Date.now()) {
@@ -59,39 +84,30 @@ export function buildFeed(signals: Signal[], options: FeedOptions, now = Date.no
     if (options.hideStarred && repo.starredByMe) continue;
     if (options.maxStars && repo.stars > options.maxStars) continue;
     if (options.createdWithinDays && now - Date.parse(repo.createdAt) > options.createdWithinDays * DAY) continue;
-
-    const text = [repo.name, repo.description ?? '', ...repo.topics].join(' ').toLowerCase();
-    if (!words.every((word) => text.includes(word))) continue;
+    if (words.length) {
+      const text = [repo.name, repo.description ?? '', ...repo.topics].join(' ').toLowerCase();
+      if (!words.every((word) => text.includes(word))) continue;
+    }
 
     // Counted before the language filter, so the menu keeps offering the others.
     if (repo.language) languages.set(repo.language, (languages.get(repo.language) ?? 0) + 1);
     if (options.language && repo.language !== options.language) continue;
 
-    // One person counts once per repo, by the strongest thing they did.
-    const byPerson = new Map<string, { signal: Signal; weight: number }>();
-    for (const signal of group) {
-      const weight = signalWeight(signal, now);
-      const best = byPerson.get(signal.person.login);
-      if (!best || weight > best.weight) byPerson.set(signal.person.login, { signal, weight });
-    }
-    const ranked = [...byPerson.values()].sort((a, b) => b.weight - a.weight);
-    const total = ranked.reduce((sum, r) => sum + r.weight, 0);
+    const total =
+      group.length === 1
+        ? signalWeight(group[0], now) // most repos, so worth the shortcut
+        : strongest(group, now).reduce((sum, { weight }) => sum + weight, 0);
 
     items.push({
       repo,
-      latest: ranked.reduce((max, r) => (r.signal.at > max ? r.signal.at : max), ''),
+      latest: group.reduce((latest, { at }) => (at > latest ? at : latest), ''),
       score: total / Math.log10(repo.stars + 10) ** WEIGHTS.popularity,
-      people: ranked.map(({ signal }) => ({
-        login: signal.person.login,
-        avatarUrl: signal.person.avatarUrl,
-        isPick: signal.isPick,
-        kind: signal.kind,
-        at: signal.at,
-        detail: signal.detail,
-      })),
+      signals: group,
     });
   }
 
-  items.sort((a, b) => (options.sort === 'new' ? b.latest.localeCompare(a.latest) : b.score - a.score));
+  // ISO dates sort correctly as plain text.
+  if (options.sort === 'new') items.sort((a, b) => (a.latest < b.latest ? 1 : a.latest > b.latest ? -1 : 0));
+  else items.sort((a, b) => b.score - a.score);
   return { items, languages: [...languages].sort((a, b) => b[1] - a[1]).map(([name]) => name) };
 }
