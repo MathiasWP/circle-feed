@@ -5,6 +5,7 @@ import type { Activity, EventKind, Person, Repo } from './github.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
 const KEEP_DAYS = 366; // the longest period the feed offers
+const DATA_VERSION = 2; // raise it when repos gain new details, and everyone is read again once
 
 export const MAX_PEOPLE = 1500; // how many people the feed can reach, nearest first
 
@@ -21,7 +22,11 @@ export interface PersonRecord extends Person {
 export interface Meta {
   picks: string[];
   lastSync: number;
+  version?: number;
+  pausedUntil?: number; // GitHub's limit was reached, so leave it alone until then
 }
+
+const EMPTY: Meta = { picks: [], lastSync: 0, version: DATA_VERSION };
 
 /** One reason a repo is in the feed: this person did this, then. */
 export interface Signal {
@@ -46,7 +51,7 @@ export class Store {
   #db: Database;
   #people = new Map<string, PersonRecord>();
   #repos = new Map<string, Repo>();
-  #meta: Meta = { picks: [], lastSync: 0 };
+  #meta: Meta = EMPTY;
   #circle: Member[] | null = null; // worked out once, until picks or follows change
 
   constructor(db: Database) {
@@ -59,7 +64,11 @@ export class Store {
     if (this.#meta !== before) return; // changed meanwhile, so memory is the newer version
     this.#people = new Map(people.map((p) => [p.key, p]));
     this.#repos = new Map(repos.map((r) => [r.id, r]));
-    this.#meta = meta ?? { picks: [], lastSync: 0 };
+    this.#meta = meta ?? EMPTY;
+    if (this.#meta.version !== DATA_VERSION) {
+      this.#meta = { ...this.#meta, lastSync: 0, version: DATA_VERSION };
+      for (const [key, person] of this.#people) this.#people.set(key, { ...person, activitySyncedAt: 0 });
+    }
     this.#circle = null;
   }
 
@@ -74,6 +83,15 @@ export class Store {
 
   async setLastSync(lastSync: number) {
     this.#meta = { ...this.#meta, lastSync };
+    await this.#db.save({ meta: this.#meta });
+  }
+
+  get pausedUntil() {
+    return this.#meta.pausedUntil ?? 0;
+  }
+
+  async setPausedUntil(pausedUntil: number) {
+    this.#meta = { ...this.#meta, pausedUntil };
     await this.#db.save({ meta: this.#meta });
   }
 
@@ -139,9 +157,13 @@ export class Store {
     return this.getPicks().filter((p) => p.followingSyncedAt < syncedBefore).map((p) => p.login);
   }
 
-  /** People to check, most relevant first, so a sync that gets cut short did the useful part. */
-  peopleToSync(syncedBefore: number): string[] {
+  /**
+   * People to check, most relevant first, so a sync that gets cut short did the useful part.
+   * Besides your picks, only those followed by at least `overlap` of them.
+   */
+  peopleToSync(syncedBefore: number, overlap = 1): string[] {
     return this.#getCircle()
+      .filter((m) => m.isPick || m.overlap >= overlap)
       .map((m) => this.#people.get(m.key)!)
       .filter((person) => person.activitySyncedAt < syncedBefore)
       .map((person) => person.login);

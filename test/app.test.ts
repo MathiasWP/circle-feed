@@ -190,3 +190,38 @@ test('someone GitHub cannot answer for does not stop the rest', async () => {
   assert.equal(sync.status.error, null);
   assert.deepEqual(names(store, 1), ['x/huge']);
 });
+
+test('catching up asks for nothing until someone is due, and respects a pause', async () => {
+  const { store, sync } = await synced('alice', 'bob');
+  fake.control.queries = 0;
+  for (let i = 0; i < 5; i++) await sync.catchUp();
+  assert.equal(fake.control.queries, 0);
+
+  // An update cut short by the limit is not retried until the limit resets.
+  fake.control.remaining = 50;
+  const other = await synced('alice', 'bob');
+  assert.ok(other.store.pausedUntil > Date.now());
+  fake.control.queries = 0;
+  for (let i = 0; i < 5; i++) await other.sync.catchUp();
+  assert.equal(fake.control.queries, 0);
+
+  // Then it only checks who is left.
+  fake.control.remaining = 4900;
+  await other.store.setPausedUntil(0);
+  await other.sync.catchUp();
+  assert.ok(names(other.store, 2).includes('x/both'));
+  assert.deepEqual(names(other.store, 2), names(store, 2));
+});
+
+test('only people within reach are checked', async () => {
+  const store = await newStore();
+  await store.setPicks([person('alice'), person('bob')]);
+  let overlap = 2;
+  const sync = new Sync(store, () => {}, () => overlap);
+  await sync.start();
+  assert.ok(names(store, 2).includes('x/both'));
+  assert.ok(!names(store, 2).includes('x/one'));
+  overlap = 1;
+  await sync.catchUp();
+  assert.ok(names(store, 2).includes('x/one'));
+});

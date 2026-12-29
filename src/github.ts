@@ -20,6 +20,12 @@ export interface Repo {
   topics: string[];
   createdAt: string;
   starredByMe: boolean;
+  // Added later, so repos saved by older versions lack these until they are read again.
+  logoUrl?: string;
+  pictureUrl?: string | null; // only when the owner chose one
+  websiteUrl?: string | null;
+  pushedAt?: string | null;
+  isArchived?: boolean;
 }
 
 export type EventKind = 'star' | 'created' | 'release';
@@ -40,9 +46,11 @@ export interface Activity {
 /** An error whose message is written for the person using the app. */
 export class GitHubError extends Error {
   kind: 'auth' | 'rate' | 'too-big' | 'network' | 'other';
-  constructor(kind: GitHubError['kind'], message: string) {
+  until: number | null; // for limits: when it is worth trying again
+  constructor(kind: GitHubError['kind'], message: string, until: number | null = null) {
     super(message);
     this.kind = kind;
+    this.until = until;
   }
 }
 
@@ -97,7 +105,7 @@ async function request(query: string, variables: Record<string, unknown>, tries 
       onWait(false);
       return request(query, variables, tries, attempt + 1);
     }
-    throw new GitHubError('rate', 'GitHub is limiting requests right now. Try again in a while.');
+    throw new GitHubError('rate', 'GitHub is limiting requests right now. Try again in a while.', Date.now() + 30 * 60_000);
   }
 
   // GitHub answers a query that took too long with one of these.
@@ -110,7 +118,7 @@ async function request(query: string, variables: Record<string, unknown>, tries 
   const body = (await response.json()) as GraphQLResponse;
   const errors = body.errors ?? [];
   if (errors.some((e) => e.type === 'RATE_LIMITED' || e.type === 'RATE_LIMIT')) {
-    throw new GitHubError('rate', 'The hourly GitHub limit is used up. Try again in up to an hour.');
+    throw new GitHubError('rate', 'The hourly GitHub limit is used up. Try again in up to an hour.', Date.now() + 60 * 60_000);
   }
   if (errors.some((e) => e.type === 'RESOURCE_LIMITS_EXCEEDED')) {
     throw new GitHubError('too-big', 'GitHub said this request was too large.');
@@ -125,7 +133,7 @@ async function request(query: string, variables: Record<string, unknown>, tries 
 function checkBudget(rateLimit: { remaining: number; resetAt: string } | null | undefined) {
   if (rateLimit && rateLimit.remaining < RESERVE_POINTS) {
     const time = new Date(rateLimit.resetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    throw new GitHubError('rate', `Paused: the hourly GitHub limit is nearly used up. It resets at ${time}.`);
+    throw new GitHubError('rate', `Paused: the hourly GitHub limit is nearly used up. It resets at ${time}.`, Date.parse(rateLimit.resetAt));
   }
 }
 
@@ -179,7 +187,8 @@ export async function getFollowing(
 }
 
 const REPO_FIELDS = `id nameWithOwner description stargazerCount createdAt isPrivate viewerHasStarred
-  primaryLanguage { name color }`;
+  primaryLanguage { name color } owner { avatarUrl(size: 88) }
+  homepageUrl pushedAt isArchived usesCustomOpenGraphImage openGraphImageUrl`;
 
 const FULL_QUERY = {
   repo: `fragment repo on Repository { ${REPO_FIELDS} repositoryTopics(first: 8) { nodes { topic { name } } } }`,
@@ -213,6 +222,11 @@ function toRepo(node: any): Repo | null {
     topics: (node.repositoryTopics?.nodes ?? []).filter(Boolean).map((t: any) => t.topic.name),
     createdAt: node.createdAt,
     starredByMe: node.viewerHasStarred,
+    logoUrl: node.owner.avatarUrl,
+    pictureUrl: node.usesCustomOpenGraphImage ? node.openGraphImageUrl : null,
+    websiteUrl: node.homepageUrl || null,
+    pushedAt: node.pushedAt,
+    isArchived: node.isArchived,
   };
 }
 

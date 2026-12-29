@@ -2,15 +2,13 @@
 
 import { openDatabase } from './db.ts';
 import { buildFeed, peopleBehind, type FeedItem, type FeedPerson } from './feed.ts';
-import { getFollowing, GitHubError, lookUpPerson, setToken, type EventKind, type Person } from './github.ts';
+import { getFollowing, GitHubError, lookUpPerson, setToken, type EventKind, type Person, type Repo } from './github.ts';
 import { Rail } from './rail.ts';
 import { finishSignIn, forgetToken, getToken, saveToken } from './session.ts';
 import { Store } from './store.ts';
 import { Sync } from './sync.ts';
-import { toggleTheme } from './theme.ts';
 
 const HOUR = 60 * 60 * 1000;
-const AUTO_SYNC_HOURS = 12;
 const PAGE_SIZE = 40;
 
 // ---------- Helpers ----------
@@ -49,12 +47,6 @@ function age(date: string | number) {
 const ago = (date: string | number) => (age(date) ? `${age(date)!.long} ago` : 'just now');
 
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
-
-/** "1.2k" or "4h", with the unit in a quieter tone. */
-function quantity(text: string) {
-  const [, number, unit] = text.match(/^([\d.,]+)(.*)$/) ?? ['', text, ''];
-  return el('span', { className: 'num' }, number, unit ? el('i', {}, unit.toLowerCase()) : null);
-}
 
 /** Small drawings, as paths on a 16 by 16 grid. */
 function icon(path: string) {
@@ -109,7 +101,10 @@ const store = new Store(
     throw error;
   }),
 );
-const sync = new Sync(store, onSyncChange);
+const sync = new Sync(store, onSyncChange, () => {
+  const { reach, overlap } = currentReach();
+  return reach === 1 ? Infinity : overlap;
+});
 
 let lastFeedUpdate = 0;
 
@@ -134,30 +129,38 @@ const isReading = () => window.scrollY > 320;
 
 function announceNews() {
   const known = new Set(items.map((item) => item.repo.id));
-  const count = findFeed().items.filter((item) => !known.has(item.repo.id)).length;
-  $('news').textContent = `Show ${plural(count, 'new repo')}`;
-  $('news').hidden = !count;
+  found = findFeed().items.map((item) => item.repo.id).filter((id) => !known.has(id));
+  $('news').textContent = `Show ${plural(found.length, 'new repo')}`;
+  $('news').hidden = !found.length;
 }
 
+// New repos can rank anywhere, so after tapping the button they come first, under their own
+// heading. They stay there until you change what the feed shows.
+let found: string[] = [];
+let onTop = new Set<string>();
+
 $('news').onclick = () => {
+  onTop = new Set(found);
   showFeed();
-  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  window.scrollTo({ top: 0, behavior: calm ? 'auto' : 'smooth' });
+  const isFar = window.scrollY > 4000 || matchMedia('(prefers-reduced-motion: reduce)').matches;
+  $('feed').scrollIntoView({ block: 'start', behavior: isFar ? 'auto' : 'smooth' });
 };
 
 function showStatus() {
-  const { running, step, done, total, waiting, progress, checked } = sync.status;
+  const { running, quiet, step, done, total, waiting, progress, checked } = sync.status;
+  const isBusy = running && !quiet;
   const picks = store.getPicks();
   const button = $<HTMLButtonElement>('sync');
-  button.disabled = running || !picks.length;
-  button.classList.toggle('busy', running);
+  button.disabled = isBusy || !picks.length;
+  button.classList.toggle('busy', isBusy);
   $('people-link').ariaLabel = `People, ${picks.length} picked`;
   $('people-link').replaceChildren(
-    ...(picks.length ? [faces(picks.slice(0, 3)), quantity(String(picks.length))] : ['Choose people']),
+    ...(picks.length ? [faces(picks.slice(0, 3)), String(picks.length)] : ['Choose people']),
   );
-  showProgress(running ? progress : null);
+  showProgress(isBusy ? progress : null);
 
   if (waiting) setStatus('GitHub asked for a short break');
+  else if (running && quiet) setStatus('Catching up');
   else if (running && progress > 0.25) setStatus(`${done.toLocaleString('en')} of ${total.toLocaleString('en')} people`);
   else if (running) setStatus(step);
   else if (sync.status.step && !checked) setStatus('Up to date');
@@ -165,20 +168,20 @@ function showStatus() {
   updateReach();
 }
 
-function syncIfOld() {
-  const isOld = Date.now() - store.lastSync > AUTO_SYNC_HOURS * HOUR;
-  if (getToken() && isOld && store.getPicks().length) void sync.start();
+/** Background updates stay out of the way, unless there is nothing to read yet. */
+function catchUp() {
+  if (getToken() && store.getPicks().length) void sync.catchUp(items.length > 0);
 }
 
 $('sync').onclick = () => void sync.start();
-setInterval(syncIfOld, HOUR);
+setInterval(catchUp, HOUR);
 
-// Phones cut the connection when the screen locks or you switch app. Carry on when you're back.
+// Phones cut the connection when the screen locks or you switch app. If that stopped an update,
+// carry on when you're back. Otherwise coming back changes nothing.
 function resume() {
-  if (document.visibilityState !== 'visible' || !getToken()) return;
-  const { error } = sync.status;
-  if (error instanceof GitHubError && error.kind === 'network') void sync.start();
-  else syncIfOld();
+  const { error, running } = sync.status;
+  const wasCutOff = error instanceof GitHubError && error.kind === 'network';
+  if (document.visibilityState === 'visible' && wasCutOff && !running) catchUp();
 }
 document.addEventListener('visibilitychange', resume);
 window.addEventListener('online', resume);
@@ -188,7 +191,7 @@ window.addEventListener('online', resume);
 const filters = $<HTMLFormElement>('filters');
 const field = (name: string) => filters.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement;
 const isChecked = (name: string) => (field(name) as HTMLInputElement).checked;
-const fieldNames = ['sort', 'days', 'search', 'language', 'maxStars', 'createdWithin', 'star', 'created', 'release', 'alreadyStarred'];
+const fieldNames = ['sort', 'days', 'search', 'language', 'maxStars', 'createdWithin', 'star', 'created', 'release', 'alreadyStarred', 'pictures'];
 
 const saved: Record<string, string | boolean> & { reach?: string } = (() => {
   try {
@@ -248,18 +251,20 @@ function currentReach(): ReachStep {
 }
 
 const rail = new Rail($('rail'), (index) => {
+  onTop.clear();
   saved.reach = reachId(reachSteps()[index]);
   describeReach();
   clearTimeout(typing);
   typing = setTimeout(() => {
     saveFilters();
     showFeed();
+    catchUp(); // reaching further may bring in people not checked yet
   }, 80); // let the line move first
 });
 
 function describeReach() {
   const { people, text } = currentReach();
-  $('reach-count').replaceChildren(quantity(people.toLocaleString('en')), people === 1 ? ' person' : ' people');
+  $('reach-count').textContent = plural(people, 'person', 'people');
   $('reach-text').textContent = text;
 }
 
@@ -286,6 +291,7 @@ const FILTER_FIELDS = ['search', 'language', 'maxStars', 'createdWithin'];
 const activeFilters = () => FILTER_FIELDS.filter((name) => !['', '0'].includes(field(name).value)).length;
 
 function clearFilters() {
+  onTop.clear();
   (document.activeElement as HTMLElement | null)?.blur();
   for (const name of FILTER_FIELDS) field(name).value = field(name) instanceof HTMLSelectElement && name !== 'language' ? '0' : '';
   saveFilters();
@@ -295,6 +301,7 @@ $('clear-filters').onclick = clearFilters;
 
 let typing: ReturnType<typeof setTimeout>;
 filters.addEventListener('input', (event) => {
+  onTop.clear();
   saveFilters();
   clearTimeout(typing);
   typing = setTimeout(showFeed, (event.target as HTMLInputElement).type === 'search' ? 200 : 0);
@@ -329,7 +336,23 @@ function personLink({ login }: { login: string }) {
   return el('a', { href: github(login), target: '_blank', rel: 'noopener' }, login);
 }
 
-/** "Created by alice, starred by bob, carol and 3 others" */
+/** Joins parts as in "a, b and c". */
+const joined = (parts: (Node | string)[]) =>
+  parts.flatMap((part, i) => (i === 0 ? [part] : [i === parts.length - 1 ? ' and ' : ', ', part]));
+
+/** Your picks by name, and a count of the people around them. */
+function whoDid(people: FeedPerson[]) {
+  const picks = people.filter((p) => p.isPick);
+  const others = people.length - picks.length;
+  if (!picks.length && others === 1) return [personLink(people[0])];
+
+  const parts: (Node | string)[] = picks.slice(0, 2).map(personLink);
+  const more = people.length - parts.length;
+  if (more) parts.push(picks.length ? `${more} more in your circle` : `${more} people in your circle`);
+  return joined(parts);
+}
+
+/** "Created by alice, starred by bob, carol and 3 more in your circle" */
 function why(people: FeedPerson[]) {
   const text = el('p');
   for (const kind of KINDS) {
@@ -339,23 +362,47 @@ function why(people: FeedPerson[]) {
     const verb = tag ? `${tag} ${VERBS[kind]}` : VERBS[kind];
     if (text.childNodes.length) text.append(`, ${verb} `);
     else text.append(tag ? `${verb} ` : `${verb[0].toUpperCase()}${verb.slice(1)} `);
-
-    const named = some.slice(0, 2);
-    const others = some.length - named.length;
-    named.forEach((person, i) => {
-      if (i) text.append(others ? ', ' : ' and ');
-      text.append(personLink(person));
-    });
-    if (others) text.append(` and ${plural(others, 'other')}`);
+    text.append(...whoDid(some));
   }
   return text;
+}
+
+/** The website's address, if it is a real one and not GitHub itself. */
+function websiteOf(repo: Repo): URL | null {
+  if (!repo.websiteUrl) return null;
+  const text = /^https?:/i.test(repo.websiteUrl) ? repo.websiteUrl : `https://${repo.websiteUrl}`;
+  const url = URL.canParse(text) ? new URL(text) : null;
+  return url && url.hostname.includes('.') && url.hostname !== 'github.com' ? url : null;
+}
+
+/** What to know before opening it: language, age, where to try it, and whether it is still alive. */
+function facts(repo: Repo) {
+  const parts: HTMLElement[] = [];
+  if (repo.language) {
+    const dot = el('i', { className: 'dot' });
+    if (repo.languageColor) dot.style.background = repo.languageColor;
+    parts.push(el('span', {}, dot, repo.language));
+  }
+
+  const quietFor = repo.pushedAt ? Date.now() - Date.parse(repo.pushedAt) : 0;
+  if (repo.isArchived) parts.push(el('span', {}, 'Archived'));
+  else if (quietFor > 180 * 24 * HOUR) parts.push(el('span', {}, `Quiet for ${age(repo.pushedAt!)!.long}`));
+  else parts.push(el('span', { title: `Created ${ago(repo.createdAt)}` }, age(repo.createdAt) ? `${age(repo.createdAt)!.long} old` : 'Brand new'));
+
+  const website = websiteOf(repo);
+  if (website) {
+    const name = website.hostname.replace(/^www\./, '');
+    parts.push(el('a', { href: website.href, target: '_blank', rel: 'noopener nofollow' }, name));
+  } else if (repo.topics.length) parts.push(el('span', { className: 'topics' }, repo.topics.slice(0, 3).join(', ')));
+  return el('div', { className: 'facts' }, ...parts);
 }
 
 const rows = new Map<string, { version: string; row: HTMLElement }>();
 
 /** The row for a repo, reused while nothing about it has changed. */
 function rowFor(item: FeedItem) {
-  const version = [item.latest, item.signals.length, item.repo.stars].join();
+  const { stars, logoUrl, pictureUrl, websiteUrl } = item.repo;
+  const version = [item.latest, item.signals.length, stars, logoUrl, pictureUrl, websiteUrl].join();
   const known = rows.get(item.repo.id);
   if (known?.version === version) {
     known.row.classList.remove('fresh'); // only fade in the first time
@@ -366,10 +413,8 @@ function rowFor(item: FeedItem) {
   return row;
 }
 
-/** "4h", in green while it is less than a day old. */
 function showTime(time: HTMLTimeElement) {
-  time.replaceChildren(quantity(age(time.dateTime)?.short ?? 'now'));
-  time.classList.toggle('fresh', Date.now() - Date.parse(time.dateTime) < 24 * HOUR);
+  time.textContent = age(time.dateTime)?.short ?? 'now';
 }
 
 // Times keep counting while the page is open.
@@ -379,31 +424,37 @@ setInterval(() => {
   if (!sync.status.running && !sync.status.error) showStatus();
 }, 60_000);
 
+/** A picture that quietly leaves if it can't be shown. */
+function picture(className: string, src: string) {
+  const image = el('img', { className, src, alt: '', loading: 'lazy' });
+  image.onerror = () => image.remove();
+  return image;
+}
+
 function repoRow(item: FeedItem) {
   const { repo } = item;
   const people = peopleBehind(item);
   const [owner, name] = repo.name.split('/');
   const description = withoutEmojiCodes(repo.description ?? '');
-  const old = age(repo.createdAt);
 
-  const link = el('a', { className: 'repo', href: github(repo.name), target: '_blank', rel: 'noopener' }, `${owner}/`, el('b', {}, name));
+  const link = el('a', { className: 'repo', href: github(repo.name), target: '_blank', rel: 'noopener' }, name);
+  link.ariaLabel = `${name} by ${owner}`;
   const time = el('time', { dateTime: item.latest, title: new Date(item.latest).toLocaleString() });
   showTime(time);
-  const language = el('i', { className: 'dot' });
-  if (repo.languageColor) language.style.background = repo.languageColor;
 
   return el(
     'li',
     { className: 'item fresh' },
-    el('div', { className: 'title' }, link, el('span', { title: plural(repo.stars, 'star') }, icon(STAR), quantity(compact.format(repo.stars)))),
-    description ? el('p', { className: 'description' }, description) : null,
     el(
       'div',
-      { className: 'facts' },
-      repo.language ? el('span', {}, language, repo.language) : null,
-      el('span', { title: `Created ${ago(repo.createdAt)}` }, old ? `${old.long} old` : 'Brand new'),
-      repo.topics.length ? el('span', { className: 'topics' }, repo.topics.slice(0, 3).join(', ')) : null,
+      { className: 'head' },
+      picture('logo', repo.logoUrl ?? `https://avatars.githubusercontent.com/${owner}?s=88`),
+      el('div', {}, link, el('p', {}, owner)),
+      el('span', { className: 'stars', title: plural(repo.stars, 'star') }, icon(STAR), compact.format(repo.stars).toLowerCase()),
     ),
+    description ? el('p', { className: 'description' }, description) : null,
+    repo.pictureUrl ? picture('picture', repo.pictureUrl) : null,
+    facts(repo),
     el('div', { className: 'who' }, faces(people.slice(0, 3)), why(people), time),
   );
 }
@@ -420,16 +471,28 @@ function dayOf(date: string) {
   return new Date(date).toLocaleDateString('en', { month: 'long', year: 'numeric' });
 }
 
-/** Rows for a stretch of the list, with a heading wherever a new day starts. */
+/** Which heading a place in the list belongs under, if any. */
+function headingAt(index: number): string | null {
+  const item = items[index];
+  if (!item) return null;
+  if (onTop.has(item.repo.id)) return 'New';
+  if (field('sort').value === 'new') return dayOf(item.latest);
+  return onTop.has(items[0].repo.id) ? 'Everything else' : null;
+}
+
+/** Rows for a stretch of the list, with a heading wherever a new part starts. */
 function rowsFor(from: number, to: number): HTMLElement[] {
-  if (field('sort').value !== 'new') return items.slice(from, to).map(rowFor);
   return items.slice(from, to).flatMap((item, i) => {
-    const day = dayOf(item.latest);
-    const before = items[from + i - 1];
-    const isNewDay = !before || dayOf(before.latest) !== day;
-    return isNewDay ? [el('li', { className: 'day' }, day), rowFor(item)] : [rowFor(item)];
+    const heading = headingAt(from + i);
+    const isNew = heading && heading !== headingAt(from + i - 1);
+    return isNew ? [el('li', { className: 'heading' }, heading), rowFor(item)] : [rowFor(item)];
   });
 }
+
+const ORDERS: Record<string, string> = {
+  best: 'What your circle likes most lately. Lesser-known repos get a boost.',
+  new: 'Everything your circle starred or made, in the order it happened.',
+};
 
 function findFeed() {
   const { reach, overlap } = currentReach();
@@ -448,13 +511,16 @@ function findFeed() {
 
 function showFeed() {
   const feed = findFeed();
-  items = feed.items;
+  const isOnTop = (item: FeedItem) => onTop.has(item.repo.id);
+  items = [...feed.items.filter(isOnTop), ...feed.items.filter((item) => !isOnTop(item))];
   shown = Math.min(PAGE_SIZE, items.length);
   $('news').hidden = true;
+  $('order').textContent = ORDERS[field('sort').value];
+  $('feed').classList.toggle('no-pictures', !isChecked('pictures'));
 
   const wanted = rowsFor(0, shown);
   const list = $('feed');
-  const isSame = wanted.length === list.children.length && wanted.every((row, i) => row.isSameNode(list.children[i]) || (row.className === 'day' && row.isEqualNode(list.children[i])));
+  const isSame = wanted.length === list.children.length && wanted.every((row, i) => row.isSameNode(list.children[i]) || (row.className === 'heading' && row.isEqualNode(list.children[i])));
   if (!isSame) list.replaceChildren(...wanted);
   offerMore();
   setLanguages(feed.languages, field('language').value);
@@ -628,20 +694,10 @@ function showView(view: 'sign-in' | 'people' | 'feed') {
   window.scrollTo(0, 0);
 }
 
-/** Lets the parts of a page arrive one after another, once, when it opens. */
-function settle(view: string) {
-  const page = $(`${view}-view`);
-  const parts = page.querySelectorAll<HTMLElement>(':scope > :not(form, ol), .reach, .controls, .item');
-  parts.forEach((part, i) => part.style.setProperty('--i', String(Math.min(i, 12))));
-  page.classList.add('settling');
-  setTimeout(() => page.classList.remove('settling'), 1200);
-}
-
 function showSignIn(message: string | null) {
   following = null; // the next person to sign in may be someone else
   showView('sign-in');
   showProgress(null);
-  settle('sign-in');
   setStatus(message ?? '', Boolean(message));
 }
 
@@ -651,7 +707,7 @@ $('token-form').onsubmit = (event) => {
   saveToken(input.value.trim());
   input.value = '';
   show();
-  syncIfOld();
+  catchUp();
 };
 
 $('sign-out').onclick = async () => {
@@ -661,12 +717,7 @@ $('sign-out').onclick = async () => {
   location.replace('/'); // a fresh page, so nothing is left in memory
 };
 
-// ---------- Theme and keyboard ----------
-
-$('theme').onclick = (event) => {
-  const box = $('theme').getBoundingClientRect();
-  void toggleTheme(event.clientX || box.x + box.width / 2, event.clientY || box.y + box.height / 2);
-};
+// ---------- Keyboard ----------
 
 /** Moves between repos. Enter opens the one in focus, as for any link. */
 function step(by: number) {
@@ -680,7 +731,6 @@ function step(by: number) {
 document.addEventListener('keydown', (event) => {
   const isTyping = (event.target as HTMLElement).matches('input:not([type=radio], [type=checkbox], [type=range]), select');
   if (isTyping || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.key === 'd') return $('theme').click();
   if ($('feed-view').hidden || sheet.open) return;
   if (event.key === 'j') step(1);
   else if (event.key === 'k') step(-1);
@@ -703,7 +753,6 @@ function show() {
   showStatus();
   if (view === 'people') void openPeople();
   else showFeed();
-  settle(view);
 }
 
 document.addEventListener('touchstart', () => {}, { passive: true }); // lets iPhones show pressed states
@@ -716,4 +765,4 @@ window.addEventListener('hashchange', () => {
 });
 show();
 if (problem && !getToken()) showSignIn(problem);
-syncIfOld();
+catchUp();
