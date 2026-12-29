@@ -8,6 +8,8 @@ export interface Person {
   login: string;
   name: string | null;
   avatarUrl: string;
+  followers?: number;
+  starCount?: number;
 }
 
 export interface Repo {
@@ -21,7 +23,6 @@ export interface Repo {
   createdAt: string;
   starredByMe: boolean;
   // Added later, so repos saved by older versions lack these until they are read again.
-  logoUrl?: string;
   pictureUrl?: string | null; // only when the owner chose one
   websiteUrl?: string | null;
   pushedAt?: string | null;
@@ -149,6 +150,17 @@ export async function lookUpPerson(login: string): Promise<(Person & { following
   return { ...person, following: following.totalCount };
 }
 
+/** With what helps to judge them. More work for GitHub, so only where it is needed. */
+const JUDGED_PERSON = `${PERSON} followers { totalCount } starredRepositories { totalCount }`;
+
+function toPerson(node: any): Person {
+  const { login, name, avatarUrl, followers, starredRepositories } = node;
+  const person: Person = { login, name, avatarUrl };
+  if (followers) person.followers = followers.totalCount;
+  if (starredRepositories) person.starCount = starredRepositories.totalCount;
+  return person;
+}
+
 /** Who someone follows, up to `max`. Leave `login` out for the token's owner. */
 export async function getFollowing(
   login: string | null,
@@ -157,27 +169,33 @@ export async function getFollowing(
   const people: Person[] = [];
   let after: string | null = null;
   let total = 0;
+  const fieldsWith = (person: string) => `following(first: 100, after: $after) {
+    totalCount pageInfo { hasNextPage endCursor } nodes { ${person} }
+  }`;
+  const ask = (person: string, tries: number) =>
+    request(
+      `query ($login: String!, $after: String) {
+        owner: user(login: $login) { ${fieldsWith(person)} } rateLimit { remaining resetAt }
+      }`,
+      { login, after },
+      tries,
+    );
 
   while (people.length < max) {
-    const fields = `following(first: 100, after: $after) {
-      totalCount pageInfo { hasNextPage endCursor } nodes { ${PERSON} }
-    }`;
     const data: any = login
-      ? await request(
-          `query ($login: String!, $after: String) {
-            owner: user(login: $login) { ${fields} } rateLimit { remaining resetAt }
-          }`,
-          { login, after },
-        )
+      ? await ask(JUDGED_PERSON, 1).catch((error) => {
+          if (isTooSlow(error)) return ask(PERSON, 2);
+          throw error;
+        })
       : await request(
-          `query ($after: String) { owner: viewer { ${fields} } rateLimit { remaining resetAt } }`,
+          `query ($after: String) { owner: viewer { ${fieldsWith(PERSON)} } rateLimit { remaining resetAt } }`,
           { after },
         );
 
     if (!data.owner) return null;
     const page = data.owner.following;
     total = page.totalCount;
-    people.push(...page.nodes.filter(Boolean));
+    people.push(...page.nodes.filter(Boolean).map(toPerson));
     if (!page.pageInfo.hasNextPage) break;
     checkBudget(data.rateLimit);
     after = page.pageInfo.endCursor;
@@ -186,8 +204,23 @@ export async function getFollowing(
   return { total, people: people.slice(0, max) };
 }
 
+/** The latest repos you starred yourself, which say most about your taste. */
+export async function getMyStars(): Promise<string[]> {
+  const data = await askForMyStars().catch((error) => {
+    if (isTooSlow(error)) return null; // nice to have, not worth stopping for
+    throw error;
+  });
+  return (data?.viewer.starredRepositories.nodes ?? []).filter(Boolean).map((node: { id: string }) => node.id);
+}
+
+const askForMyStars = () =>
+  request(
+    `{ viewer { starredRepositories(first: 100, orderBy: { field: STARRED_AT, direction: DESC }) { nodes { id } } } }`,
+    {},
+  );
+
 const REPO_FIELDS = `id nameWithOwner description stargazerCount createdAt isPrivate viewerHasStarred
-  primaryLanguage { name color } owner { avatarUrl(size: 88) }
+  primaryLanguage { name color }
   homepageUrl pushedAt isArchived usesCustomOpenGraphImage openGraphImageUrl`;
 
 const FULL_QUERY = {
@@ -222,7 +255,6 @@ function toRepo(node: any): Repo | null {
     topics: (node.repositoryTopics?.nodes ?? []).filter(Boolean).map((t: any) => t.topic.name),
     createdAt: node.createdAt,
     starredByMe: node.viewerHasStarred,
-    logoUrl: node.owner.avatarUrl,
     pictureUrl: node.usesCustomOpenGraphImage ? node.openGraphImageUrl : null,
     websiteUrl: node.homepageUrl || null,
     pushedAt: node.pushedAt,

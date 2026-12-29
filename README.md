@@ -1,6 +1,6 @@
 # Circle Feed
 
-A simple feed of GitHub repos, found by people whose taste you trust. You pick a few people, and choose whether to also include the people they follow.
+A simple feed of GitHub repos, found by people whose taste you trust. You pick a few people, and it finds the most valuable people around them.
 
 ![The feed page, with made-up people and repos](docs/feed.png)
 
@@ -48,13 +48,13 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **What it reads.** For each person: their 30 latest stars, 5 newest repos, and the latest release of the 5 repos they pushed to last. Results are kept for a year, so the feed's history grows over time.
 
-**When it updates.** When you save your picks or press Update. It also catches up quietly when you open the page: picks after an hour, everyone else after 12. Only people within the distance you chose are checked. The page has to stay open meanwhile, and it carries on where it left off if it was cut short.
+**When it updates.** When you save your picks or press Update. It also catches up quietly when you open the page: picks after an hour, everyone else after 12. Only people who could be in your circle are checked. The page has to stay open meanwhile, and it carries on where it left off if it was cut short.
 
-**How far out.** Drag along the line of faces to go from your picks only, to people followed by at least 5, 4, 3 or 2 of your picks, to anyone they follow.
+**Your circle.** Everyone your picks follow is a candidate, and the most valuable 25, 75 or 200 of them make it in. Someone ranks higher when more of your picks follow them (a pick who follows few people counts more), when they star the same repos as you and your picks (shared small repos count more than famous ones), and when they star regularly without starring everything. The app reads twice as many people as fit, then keeps the best half. Tap the faces to see who is in and why, to turn someone into a pick, or to hide them. The numbers are in `src/circle.ts`.
 
 **How it ranks.** A repo scores higher when more people starred it, when those people are closer to you, and when it happened recently. Repos that are already famous are pushed down. All the numbers are in `WEIGHTS` at the top of `src/feed.ts`.
 
-**Limits.** It reads up to 1,000 follows per pick and includes up to 1,500 people, starting with those most of your picks follow. If GitHub's hourly limit is close, it pauses and tells you when the limit resets.
+**Limits.** It reads up to 1,000 follows per pick. If GitHub's hourly limit is close, it pauses and tells you when the limit resets.
 
 **Privacy.** Signing in asks for no permissions, so GitHub only allows reading public information. The access token goes to the visitor's browser and is not stored on the server. Signing out removes the token, picks and feed from the browser. Picks don't follow you to another browser or device.
 
@@ -65,7 +65,7 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 | File | What it does |
 | --- | --- |
 | `src/app.ts` | The page |
-| `src/rail.ts` | The line of faces you drag along to choose how far out to go |
+| `src/circle.ts` | Who belongs in your circle |
 | `src/github.ts` | Queries to GitHub |
 | `src/sync.ts` | Decides who to check, and when |
 | `src/store.ts`, `src/db.ts` | What the app knows, saved in the browser |

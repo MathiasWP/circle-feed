@@ -1,6 +1,7 @@
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
+import { SIZES, type Size } from '../src/circle.ts';
 import { openDatabase } from '../src/db.ts';
 import { buildFeed, peopleBehind, type FeedOptions } from '../src/feed.ts';
 import * as github from '../src/github.ts';
@@ -53,52 +54,52 @@ async function synced(...picks: string[]) {
 const defaults: FeedOptions = {
   sort: 'best', kinds: ['star', 'created'], language: '', search: '', maxStars: 0, createdWithinDays: 0, hideStarred: true,
 };
-const names = (store: Store, reach: 1 | 2, overlap = 1, options: Partial<FeedOptions> = {}, days = 30) =>
-  buildFeed(store.getSignals({ reach, overlap, since: daysAgo(days) }), { ...defaults, ...options }).items.map((i) => i.repo.name);
+const names = (store: Store, size: Size, options: Partial<FeedOptions> = {}, days = 30) =>
+  buildFeed(store.getSignals({ size, since: daysAgo(days) }), { ...defaults, ...options }).items.map((i) => i.repo.name);
 
-test('distance and overlap decide who is in the feed', async () => {
+test('the circle adds the people your picks follow', async () => {
   const { store, sync } = await synced('alice', 'bob');
   assert.equal(sync.status.error, null);
-  assert.deepEqual(names(store, 1).sort(), ['alice/own', 'x/huge', 'x/small']);
-  assert.deepEqual(names(store, 2, 2).sort(), ['alice/own', 'x/both', 'x/huge', 'x/small']);
-  assert.deepEqual(names(store, 2, 1).sort(), ['alice/own', 'x/both', 'x/huge', 'x/one', 'x/small']);
-  assert.deepEqual(store.circleSizes(), { picks: 2, byOverlap: [2, 1] });
+  assert.deepEqual(names(store, 'picks').sort(), ['alice/own', 'x/huge', 'x/small']);
+  assert.deepEqual(names(store, 'small').sort(), ['alice/own', 'x/both', 'x/huge', 'x/one', 'x/small']);
+  // dan is followed by both picks, erin by one.
+  assert.deepEqual(store.getFriends().map((f) => [f.person.login, f.followedBy.length]), [['dan', 2], ['erin', 1]]);
 });
 
 test('private repos and stars on your own repo never show up', async () => {
   const { store } = await synced('alice');
-  const signals = store.getSignals({ reach: 1, overlap: 1, since: daysAgo(30) });
+  const signals = store.getSignals({ size: 'picks', since: daysAgo(30) });
   assert.ok(!signals.some((s) => s.repo.name === 'x/secret'));
   assert.deepEqual(signals.filter((s) => s.repo.name === 'alice/own').map((s) => s.kind).sort(), ['created', 'release']);
 });
 
 test('small finds rank above famous repos', async () => {
   const { store } = await synced('alice', 'bob');
-  const order = names(store, 1);
+  const order = names(store, 'picks');
   assert.ok(order.indexOf('x/small') < order.indexOf('x/huge'));
 });
 
 test('filters', async () => {
   const { store } = await synced('alice', 'bob');
-  assert.deepEqual(names(store, 1, 1, { language: 'Rust' }), ['x/small']);
-  assert.deepEqual(names(store, 1, 1, { search: 'TERMINAL' }), ['x/small']);
-  assert.deepEqual(names(store, 1, 1, { createdWithinDays: 90 }), ['alice/own']);
-  assert.deepEqual(names(store, 1, 1, { kinds: ['release'] }), ['alice/own']);
-  assert.ok(!names(store, 1, 1, { maxStars: 500 }).includes('x/huge'));
-  assert.ok(names(store, 2, 1, { hideStarred: false }).includes('x/mine'));
-  assert.ok(names(store, 1, 1, {}, 90).includes('x/old'));
+  assert.deepEqual(names(store, 'picks', { language: 'Rust' }), ['x/small']);
+  assert.deepEqual(names(store, 'picks', { search: 'TERMINAL' }), ['x/small']);
+  assert.deepEqual(names(store, 'picks', { createdWithinDays: 90 }), ['alice/own']);
+  assert.deepEqual(names(store, 'picks', { kinds: ['release'] }), ['alice/own']);
+  assert.ok(!names(store, 'picks', { maxStars: 500 }).includes('x/huge'));
+  assert.ok(names(store, 'large', { hideStarred: false }).includes('x/mine'));
+  assert.ok(names(store, 'picks', {}, 90).includes('x/old'));
 });
 
 test('removing a pick removes their circle, and unstarred repos disappear', async () => {
   const { store, sync } = await synced('alice', 'bob');
   await store.setPicks([person('bob')]);
-  assert.ok(!names(store, 2).includes('x/one'));
+  assert.ok(!names(store, 'large').includes('x/one'));
 
   const { activity } = await github.getActivity(['bob']);
   activity[0].events = activity[0].events.filter((e) => e.repo.name !== 'x/huge');
   activity[0].oldestStarSeen = daysAgo(90);
   await store.saveActivity(['bob'], activity, Date.now());
-  assert.ok(!names(store, 1).includes('x/huge'));
+  assert.ok(!names(store, 'picks').includes('x/huge'));
   assert.equal(sync.status.running, false);
 });
 
@@ -112,12 +113,12 @@ test('a nearly used up limit pauses the sync but keeps what was fetched', async 
   fake.control.remaining = 50;
   const { store, sync } = await synced('alice');
   assert.match(sync.status.error!.message, /resets at/);
-  assert.ok(names(store, 1).includes('x/small'));
+  assert.ok(names(store, 'picks').includes('x/small'));
 
   fake.control.remaining = 4900;
   await sync.start();
   assert.equal(sync.status.error, null);
-  assert.ok(names(store, 2).includes('x/both'));
+  assert.ok(names(store, 'large').includes('x/both'));
 });
 
 test('a second sync right away asks for nothing', async () => {
@@ -135,7 +136,7 @@ test('changing picks during a sync includes the new pick', async () => {
   await store.setPicks([person('alice')]);
   void sync.start();
   await running;
-  assert.ok(names(store, 2).includes('x/one'));
+  assert.ok(names(store, 'large').includes('x/one'));
 });
 
 test('bad tokens and unknown people give clear answers', async () => {
@@ -155,22 +156,22 @@ test('everything survives closing the page, and tidying removes what is out of r
 
   const reopened = new Store(await openDatabase(name));
   await reopened.load();
-  assert.deepEqual(names(reopened, 2), names(store, 2));
+  assert.deepEqual(names(reopened, 'large'), names(store, 'large'));
   assert.ok(reopened.lastSync > 0);
 
   await reopened.setPicks([person('bob')]);
   await reopened.tidy();
   await store.load();
   await store.setPicks([person('alice'), person('bob')]);
-  assert.ok(!names(store, 2).includes('x/one'));
+  assert.ok(!names(store, 'large').includes('x/one'));
 
   await store.clear();
-  assert.deepEqual([store.getPicks(), store.lastSync, names(store, 2)], [[], 0, []]);
+  assert.deepEqual([store.getPicks(), store.lastSync, names(store, 'large')], [[], 0, []]);
 });
 
 test('each person is listed once per repo, closest first', async () => {
   const { store } = await synced('alice', 'bob');
-  const signals = store.getSignals({ reach: 2, overlap: 1, since: daysAgo(30) });
+  const signals = store.getSignals({ size: 'large', since: daysAgo(30) });
   const { items } = buildFeed(signals, { ...defaults, kinds: ['star', 'created', 'release'] });
   const people = (name: string) => peopleBehind(items.find((i) => i.repo.name === name)!);
   assert.deepEqual(people('alice/own').map((p) => [p.login, p.kind]), [['alice', 'created']]);
@@ -181,14 +182,14 @@ test('someone GitHub is slow for still shows up, with less detail', async () => 
   fake.control.tooSlowFor = ['alice'];
   const { store, sync } = await synced('alice', 'bob');
   assert.equal(sync.status.error, null);
-  assert.ok(names(store, 1).includes('x/small'));
+  assert.ok(names(store, 'picks').includes('x/small'));
 });
 
 test('someone GitHub cannot answer for does not stop the rest', async () => {
   fake.control.unanswerable = ['alice'];
   const { store, sync } = await synced('alice', 'bob');
   assert.equal(sync.status.error, null);
-  assert.deepEqual(names(store, 1), ['x/huge']);
+  assert.deepEqual(names(store, 'picks'), ['x/huge']);
 });
 
 test('catching up asks for nothing until someone is due, and respects a pause', async () => {
@@ -209,19 +210,43 @@ test('catching up asks for nothing until someone is due, and respects a pause', 
   fake.control.remaining = 4900;
   await other.store.setPausedUntil(0);
   await other.sync.catchUp();
-  assert.ok(names(other.store, 2).includes('x/both'));
-  assert.deepEqual(names(other.store, 2), names(store, 2));
+  assert.ok(names(other.store, 'large').includes('x/both'));
+  assert.deepEqual(names(other.store, 'large'), names(store, 'large'));
 });
 
-test('only people within reach are checked', async () => {
+test('friends rank by trust, shared taste and how they star', async () => {
+  const repos = ['gem', 'odd', 'r1', 'r2', 'r3', 'r4', 'r5'].map((name) => ({ name: `x/${name}`, stars: 200 }));
+  const steady = (...names: string[]): [string, number][] => names.map((name, i) => [`x/${name}`, 5 + i * 12]);
+  Object.assign(world.users, {
+    pick: { follows: ['kindred', 'stranger', 'silent', 'hoarder'], stars: [['x/gem', 3], ['x/odd', 4]] },
+    kindred: { stars: steady('gem', 'odd', 'r1') },
+    stranger: { stars: steady('r1', 'r2', 'r3') },
+    silent: { stars: [['x/r1', 200]] },
+    hoarder: { stars: Array.from({ length: 30 }, (_, i) => [`x/r${(i % 5) + 1}`, i / 30]) },
+  });
+  world.repos.push(...repos);
+  const { store } = await synced('pick');
+  const friends = store.getFriends();
+  assert.deepEqual(friends.map((f) => f.person.login), ['kindred', 'stranger', 'hoarder', 'silent']);
+  assert.equal(friends[0].shared, 2);
+
+  await store.hide('Kindred');
+  assert.ok(!store.getFriends().some((f) => f.person.login === 'kindred'));
+  await store.hide(null);
+  assert.equal(store.getFriends()[0].person.login, 'kindred');
+});
+
+test('a circle never holds more than its size, and only as many as needed are read', async () => {
+  const many = Array.from({ length: 300 }, (_, i) => `many${i}`);
+  Object.assign(world.users, { hub: { follows: many } }, Object.fromEntries(many.map((name) => [name, { stars: [['x/one', 2]] }])));
   const store = await newStore();
-  await store.setPicks([person('alice'), person('bob')]);
-  let overlap = 2;
-  const sync = new Sync(store, () => {}, () => overlap);
+  await store.setPicks([person('hub')]);
+  let size: Size = 'small';
+  const sync = new Sync(store, () => {}, () => size);
   await sync.start();
-  assert.ok(names(store, 2).includes('x/both'));
-  assert.ok(!names(store, 2).includes('x/one'));
-  overlap = 1;
+  const read = () => store.getFriends().filter((f) => f.person.activitySyncedAt).length;
+  assert.deepEqual([store.getCircle('small').length, read()], [SIZES.small, SIZES.small * 2]);
+  size = 'medium';
   await sync.catchUp();
-  assert.ok(names(store, 2).includes('x/one'));
+  assert.deepEqual([store.getCircle('medium').length, read()], [SIZES.medium, SIZES.medium * 2]);
 });

@@ -5,9 +5,6 @@ import type { EventKind, Repo } from './github.ts';
 import type { Signal } from './store.ts';
 
 export const WEIGHTS = {
-  pick: 1, // someone you chose
-  perOverlap: 0.25, // someone they follow: this much per pick who follows them...
-  maxIndirect: 0.9, // ...but never as much as a pick
   kind: { star: 1, created: 1.2, release: 0.4 } satisfies Record<EventKind, number>,
   halfLifeDays: 14, // a signal counts half as much after this long
   popularity: 1.5, // higher pushes already famous repos further down. 0 turns it off
@@ -40,10 +37,9 @@ export interface FeedPerson {
   detail: string | null;
 }
 
-function signalWeight({ isPick, overlap, kind, at }: Signal, now: number): number {
-  const person = isPick ? WEIGHTS.pick : Math.min(WEIGHTS.maxIndirect, overlap * WEIGHTS.perOverlap);
+function signalWeight({ weight, kind, at }: Signal, now: number): number {
   const ageDays = Math.max(0, now - Date.parse(at)) / DAY;
-  return person * WEIGHTS.kind[kind] * 0.5 ** (ageDays / WEIGHTS.halfLifeDays);
+  return weight * WEIGHTS.kind[kind] * 0.5 ** (ageDays / WEIGHTS.halfLifeDays);
 }
 
 /** One person counts once per repo, by the strongest thing they did. Strongest person first. */
