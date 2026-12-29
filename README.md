@@ -10,17 +10,13 @@ Everyone who visits signs in with GitHub and gets their own feed. It runs in the
 
 It runs on Cloudflare's free Workers plan. Page views are free and unlimited there, and the sign-in step fits well within the free 100,000 requests a day. Stay on the free plan and there is nothing to be billed for.
 
-You need [Node.js](https://nodejs.org) 22.19 or newer and a free [Cloudflare account](https://dash.cloudflare.com/sign-up).
+You need a free [Cloudflare account](https://dash.cloudflare.com/sign-up). Everything below works in a browser, also on a phone.
 
 **1. Deploy the site**
 
-```bash
-npm install
-npx wrangler login
-npm run deploy
-```
+In the [Cloudflare dashboard](https://dash.cloudflare.com), open Workers & Pages, choose Create application, then GitHub, and pick this repo. Keep the name `circle-feed` and the suggested settings, and choose Save and Deploy. You get an address such as `https://circle-feed.your-name.workers.dev`.
 
-The last command prints your address, such as `https://circle-feed.your-name.workers.dev`.
+From then on, every change to `main` is published by itself.
 
 **2. Register it with GitHub**
 
@@ -28,14 +24,14 @@ The last command prints your address, such as `https://circle-feed.your-name.wor
 
 **3. Give the site its keys**
 
-Each command asks you to paste a value. They are stored by Cloudflare, never in this repo.
+In Cloudflare, open the `circle-feed` Worker, then Settings, and find Variables and Secrets. Add two with the type Secret, then choose Deploy:
 
-```bash
-npx wrangler secret put GITHUB_CLIENT_ID
-npx wrangler secret put GITHUB_CLIENT_SECRET
-```
+- `GITHUB_CLIENT_ID`
+- `GITHUB_CLIENT_SECRET`
 
-Sign-in works right away. To publish later changes, run `npm run deploy` again.
+They are stored by Cloudflare, never in this repo. Sign-in works right away.
+
+**From a terminal instead.** With [Node.js](https://nodejs.org) 22.19 or newer, run `npm install`, `npx wrangler login` and `npm run deploy` for step 1, and `npx wrangler secret put <name>` for each key in step 3.
 
 ## Run it on your computer
 
