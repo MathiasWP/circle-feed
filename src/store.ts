@@ -1,11 +1,26 @@
-// Local storage. A single SQLite file, using the database built into Node.
+// Everything the app knows, held in memory and saved to the browser's database.
 
-import { DatabaseSync } from 'node:sqlite';
-import type { Activity, EventKind, Person } from './github.ts';
+import type { Database } from './db.ts';
+import type { Activity, EventKind, Person, Repo } from './github.ts';
 
-export interface Pick extends Person {
+const DAY = 24 * 60 * 60 * 1000;
+const KEEP_DAYS = 366; // the longest period the feed offers
+
+export const MAX_PEOPLE = 1500; // how many people the feed can reach, nearest first
+
+export interface PersonRecord extends Person {
+  key: string; // lowercase login
   following: number | null;
+  follows: string[]; // keys of the people they follow, only read for picks
   problem: string | null;
+  followingSyncedAt: number;
+  activitySyncedAt: number;
+  events: { kind: EventKind; at: string; detail: string | null; repoId: string }[];
+}
+
+export interface Meta {
+  picks: string[];
+  lastSync: number;
 }
 
 /** One reason a repo is in the feed: this person did this, then. */
@@ -13,230 +28,183 @@ export interface Signal {
   kind: EventKind;
   at: string;
   detail: string | null;
-  login: string;
-  avatarUrl: string;
+  person: Person;
   isPick: boolean;
   overlap: number; // how many of your picks follow this person
-  repoId: string;
-  repoName: string;
-  description: string | null;
-  stars: number;
-  language: string | null;
-  languageColor: string | null;
-  topics: string;
-  createdAt: string;
-  starredByMe: number;
+  repo: Repo;
 }
 
-const SCHEMA = `
-  PRAGMA journal_mode = WAL;
-  CREATE TABLE IF NOT EXISTS people (
-    login TEXT PRIMARY KEY COLLATE NOCASE,
-    name TEXT,
-    avatar_url TEXT NOT NULL,
-    following INTEGER,
-    problem TEXT,
-    following_synced_at INTEGER NOT NULL DEFAULT 0,
-    activity_synced_at INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE TABLE IF NOT EXISTS picks (login TEXT PRIMARY KEY COLLATE NOCASE);
-  CREATE TABLE IF NOT EXISTS follows (
-    follower TEXT NOT NULL COLLATE NOCASE,
-    followee TEXT NOT NULL COLLATE NOCASE,
-    PRIMARY KEY (follower, followee)
-  );
-  CREATE TABLE IF NOT EXISTS repos (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    description TEXT,
-    stars INTEGER NOT NULL,
-    language TEXT,
-    language_color TEXT,
-    topics TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    starred_by_me INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS events (
-    kind TEXT NOT NULL,
-    login TEXT NOT NULL COLLATE NOCASE,
-    repo_id TEXT NOT NULL,
-    at TEXT NOT NULL,
-    detail TEXT,
-    PRIMARY KEY (login, kind, repo_id)
-  );
-  CREATE INDEX IF NOT EXISTS events_at ON events (at);
-  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-`;
+interface Member {
+  person: PersonRecord;
+  isPick: boolean;
+  overlap: number;
+}
 
-// Your picks, plus everyone they follow, with how many picks follow each one.
-const CIRCLE = `
-  circle AS (
-    SELECT login, 1 AS is_pick, 0 AS overlap FROM picks
-    UNION ALL
-    SELECT f.followee, 0, COUNT(*) FROM follows f
-    JOIN picks p ON p.login = f.follower
-    WHERE f.followee NOT IN (SELECT login FROM picks)
-    GROUP BY f.followee
-  )`;
+const toKey = (login: string) => login.toLowerCase();
 
 export class Store {
-  #db: DatabaseSync;
+  #db: Database;
+  #people = new Map<string, PersonRecord>();
+  #repos = new Map<string, Repo>();
+  #meta: Meta = { picks: [], lastSync: 0 };
 
-  constructor(path: string) {
-    this.#db = new DatabaseSync(path);
-    this.#db.exec(SCHEMA);
+  constructor(db: Database) {
+    this.#db = db;
   }
 
-  #transaction(work: () => void) {
-    this.#db.exec('BEGIN');
-    try {
-      work();
-      this.#db.exec('COMMIT');
-    } catch (error) {
-      this.#db.exec('ROLLBACK');
-      throw error;
+  async load() {
+    const before = this.#meta;
+    const { people, repos, meta } = await this.#db.load();
+    if (this.#meta !== before) return; // changed meanwhile, so memory is the newer version
+    this.#people = new Map(people.map((p) => [p.key, p]));
+    this.#repos = new Map(repos.map((r) => [r.id, r]));
+    this.#meta = meta ?? { picks: [], lastSync: 0 };
+  }
+
+  async clear() {
+    await this.#db.clear();
+    await this.load();
+  }
+
+  get lastSync() {
+    return this.#meta.lastSync;
+  }
+
+  async setLastSync(lastSync: number) {
+    this.#meta = { ...this.#meta, lastSync };
+    await this.#db.save({ meta: this.#meta });
+  }
+
+  /** Adds or refreshes someone's name and picture, keeping what is known about them. */
+  #remember({ login, name, avatarUrl }: Person): PersonRecord {
+    const key = toKey(login);
+    const known = this.#people.get(key) ?? {
+      key, following: null, follows: [], problem: null, followingSyncedAt: 0, activitySyncedAt: 0, events: [],
+    };
+    const person = { ...known, login, name, avatarUrl };
+    this.#people.set(key, person);
+    return person;
+  }
+
+  getPicks(): PersonRecord[] {
+    return this.#meta.picks.flatMap((key) => this.#people.get(key) ?? []);
+  }
+
+  async setPicks(people: Person[]) {
+    const saved = people.map((p) => this.#remember(p));
+    this.#meta = { ...this.#meta, picks: [...new Set(saved.map((p) => p.key))].sort() };
+    await this.#db.save({ people: saved, meta: this.#meta });
+  }
+
+  /** Your picks, then the people they follow, those followed by most picks first. */
+  #circle(): Member[] {
+    const picks = new Set(this.#meta.picks);
+    const overlaps = new Map<string, number>();
+    for (const pick of this.getPicks()) {
+      for (const key of pick.follows) {
+        if (!picks.has(key)) overlaps.set(key, (overlaps.get(key) ?? 0) + 1);
+      }
     }
-  }
-
-  #savePeople(people: Person[]) {
-    const save = this.#db.prepare(`
-      INSERT INTO people (login, name, avatar_url) VALUES (?, ?, ?)
-      ON CONFLICT (login) DO UPDATE SET name = excluded.name, avatar_url = excluded.avatar_url`);
-    for (const p of people) save.run(p.login, p.name, p.avatarUrl);
-  }
-
-  getPicks(): Pick[] {
-    return this.#db
-      .prepare(
-        `SELECT p.login, p.name, p.avatar_url AS avatarUrl, p.following, p.problem
-         FROM picks JOIN people p ON p.login = picks.login ORDER BY p.login`,
-      )
-      .all() as unknown as Pick[];
-  }
-
-  setPicks(people: Person[]) {
-    this.#transaction(() => {
-      this.#savePeople(people);
-      this.#db.exec('DELETE FROM picks');
-      const add = this.#db.prepare('INSERT OR IGNORE INTO picks (login) VALUES (?)');
-      for (const p of people) add.run(p.login);
-    });
-  }
-
-  picksToExpand(syncedBefore: number): string[] {
-    return (
-      this.#db
-        .prepare(
-          `SELECT p.login FROM picks JOIN people p ON p.login = picks.login
-           WHERE p.following_synced_at < ? ORDER BY p.login`,
-        )
-        .all(syncedBefore) as { login: string }[]
-    ).map((row) => row.login);
-  }
-
-  saveFollowing(login: string, result: { total: number; people: Person[] } | null, now: number) {
-    this.#transaction(() => {
-      if (!result) {
-        this.#db
-          .prepare('UPDATE people SET problem = ?, following_synced_at = ? WHERE login = ?')
-          .run('GitHub can no longer find this user', now, login);
-        return;
-      }
-      this.#savePeople(result.people);
-      this.#db.prepare('DELETE FROM follows WHERE follower = ?').run(login);
-      const add = this.#db.prepare('INSERT OR IGNORE INTO follows (follower, followee) VALUES (?, ?)');
-      for (const p of result.people) add.run(login, p.login);
-      this.#db
-        .prepare('UPDATE people SET following = ?, problem = NULL, following_synced_at = ? WHERE login = ?')
-        .run(result.total, now, login);
-    });
-  }
-
-  /** People to check, most relevant first, so a sync that gets cut short did the useful part. */
-  peopleToSync(syncedBefore: number, max: number): string[] {
-    return (
-      this.#db
-        .prepare(
-          `WITH ${CIRCLE}, nearest AS (
-             SELECT c.login, c.is_pick, c.overlap, p.activity_synced_at AS synced_at
-             FROM circle c JOIN people p ON p.login = c.login
-             ORDER BY c.is_pick DESC, c.overlap DESC, c.login LIMIT ?
-           )
-           SELECT login FROM nearest WHERE synced_at < ?
-           ORDER BY is_pick DESC, overlap DESC, synced_at, login`,
-        )
-        .all(max, syncedBefore) as { login: string }[]
-    ).map((row) => row.login);
-  }
-
-  saveActivity(asked: string[], activity: Activity[], now: number) {
-    const saveRepo = this.#db.prepare(`
-      INSERT INTO repos (id, name, description, stars, language, language_color, topics, created_at, starred_by_me)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description,
-        stars = excluded.stars, language = excluded.language, language_color = excluded.language_color,
-        topics = excluded.topics, starred_by_me = excluded.starred_by_me`);
-    const saveEvent = this.#db.prepare(`
-      INSERT INTO events (kind, login, repo_id, at, detail) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (login, kind, repo_id) DO UPDATE SET at = excluded.at, detail = excluded.detail`);
-    const forgetStars = this.#db.prepare(`DELETE FROM events WHERE login = ? AND kind = 'star' AND at >= ?`);
-    const markSynced = this.#db.prepare('UPDATE people SET activity_synced_at = ? WHERE login = ?');
-
-    this.#transaction(() => {
-      for (const { login, events, oldestStarSeen } of activity) {
-        // Replace the stretch we just saw, so repos they have unstarred disappear.
-        if (oldestStarSeen) forgetStars.run(login, oldestStarSeen);
-        for (const { kind, at, detail, repo } of events) {
-          saveRepo.run(
-            repo.id, repo.name, repo.description, repo.stars, repo.language, repo.languageColor,
-            JSON.stringify(repo.topics), repo.createdAt, Number(repo.starredByMe),
-          );
-          saveEvent.run(kind, login, repo.id, at, detail);
-        }
-      }
-      // Includes people GitHub had nothing for, so they aren't retried every time.
-      for (const login of asked) markSynced.run(now, login);
-    });
-  }
-
-  getSignals(options: { reach: 1 | 2; overlap: number; since: string }): Signal[] {
-    return this.#db
-      .prepare(
-        `WITH ${CIRCLE}
-         SELECT e.kind, e.at, e.detail, c.login, p.avatar_url AS avatarUrl,
-           c.is_pick AS isPick, c.overlap,
-           r.id AS repoId, r.name AS repoName, r.description, r.stars, r.language,
-           r.language_color AS languageColor, r.topics, r.created_at AS createdAt,
-           r.starred_by_me AS starredByMe
-         FROM events e
-         JOIN circle c ON c.login = e.login
-         JOIN people p ON p.login = c.login
-         JOIN repos r ON r.id = e.repo_id
-         WHERE e.at >= ? AND (c.is_pick = 1 OR (? = 2 AND c.overlap >= ?))`,
-      )
-      .all(options.since, options.reach, options.overlap) as unknown as Signal[];
+    const others = [...overlaps]
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+      .flatMap(([key, overlap]) => {
+        const person = this.#people.get(key);
+        return person ? [{ person, isPick: false, overlap }] : [];
+      });
+    return [...this.getPicks().map((person) => ({ person, isPick: true, overlap: 0 })), ...others].slice(0, MAX_PEOPLE);
   }
 
   /** How many people are in reach at each "followed by at least N" setting. */
   circleSizes(): { picks: number; byOverlap: number[] } {
-    const picks = (this.#db.prepare('SELECT COUNT(*) AS n FROM picks').get() as { n: number }).n;
-    const rows = this.#db
-      .prepare(`WITH ${CIRCLE} SELECT overlap, COUNT(*) AS n FROM circle WHERE is_pick = 0 GROUP BY overlap`)
-      .all() as { overlap: number; n: number }[];
-    const byOverlap = Array.from({ length: Math.min(picks, 5) }, (_, i) =>
-      rows.filter((r) => r.overlap >= i + 1).reduce((sum, r) => sum + r.n, 0),
-    );
+    const picks = this.getPicks().length;
+    const others = this.#circle().filter((m) => !m.isPick);
+    const byOverlap = Array.from({ length: Math.min(picks, 5) }, (_, i) => others.filter((m) => m.overlap > i).length);
     return { picks, byOverlap };
   }
 
-  get lastSync(): number {
-    const row = this.#db.prepare(`SELECT value FROM meta WHERE key = 'last_sync'`).get() as { value: string } | undefined;
-    return Number(row?.value ?? 0);
+  picksToExpand(syncedBefore: number): string[] {
+    return this.getPicks().filter((p) => p.followingSyncedAt < syncedBefore).map((p) => p.login);
   }
 
-  set lastSync(time: number) {
-    this.#db
-      .prepare(`INSERT INTO meta VALUES ('last_sync', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
-      .run(String(time));
+  /** People to check, most relevant first, so a sync that gets cut short did the useful part. */
+  peopleToSync(syncedBefore: number): string[] {
+    return this.#circle().filter((m) => m.person.activitySyncedAt < syncedBefore).map((m) => m.person.login);
+  }
+
+  async saveFollowing(login: string, result: { total: number; people: Person[] } | null, now: number) {
+    const person = this.#people.get(toKey(login));
+    if (!person) return;
+    const changed = (result?.people ?? []).map((p) => this.#remember(p));
+    const updated: PersonRecord = result
+      ? {
+          ...this.#people.get(person.key)!,
+          following: result.total,
+          follows: changed.map((p) => p.key),
+          problem: null,
+          followingSyncedAt: now,
+        }
+      : { ...person, problem: 'GitHub can no longer find this user', followingSyncedAt: now };
+    this.#people.set(person.key, updated);
+    await this.#db.save({ people: [...changed, updated] });
+  }
+
+  async saveActivity(asked: string[], activity: Activity[], now: number) {
+    const found = new Map(activity.map((a) => [toKey(a.login), a]));
+    const oldest = new Date(now - KEEP_DAYS * DAY).toISOString();
+    const people: PersonRecord[] = [];
+    const repos = new Map<string, Repo>();
+
+    for (const login of asked) {
+      const person = this.#people.get(toKey(login));
+      if (!person) continue;
+      // Marked as checked even if GitHub had nothing, so they aren't retried every time.
+      const updated = { ...person, activitySyncedAt: now };
+      const news = found.get(person.key);
+      if (news) {
+        const id = (e: { kind: string; repoId: string }) => `${e.kind} ${e.repoId}`;
+        const events = new Map(
+          person.events
+            // Replace the stretch of stars we just saw, so repos they have unstarred disappear.
+            .filter((e) => e.kind !== 'star' || !news.oldestStarSeen || e.at < news.oldestStarSeen)
+            .map((e) => [id(e), e]),
+        );
+        for (const { kind, at, detail, repo } of news.events) {
+          if (at < oldest) continue;
+          events.set(id({ kind, repoId: repo.id }), { kind, at, detail, repoId: repo.id });
+          repos.set(repo.id, repo);
+        }
+        updated.events = [...events.values()].filter((e) => e.at >= oldest);
+      }
+      this.#people.set(person.key, updated);
+      people.push(updated);
+    }
+
+    for (const [id, repo] of repos) this.#repos.set(id, repo);
+    await this.#db.save({ people, repos: [...repos.values()] });
+  }
+
+  /** Forgets people who are no longer in reach, and repos nobody points to. */
+  async tidy() {
+    const keep = new Set(this.#meta.picks);
+    for (const pick of this.getPicks()) for (const key of pick.follows) keep.add(key);
+    const removePeople = [...this.#people.keys()].filter((key) => !keep.has(key));
+    for (const key of removePeople) this.#people.delete(key);
+
+    const used = new Set([...this.#people.values()].flatMap((p) => p.events.map((e) => e.repoId)));
+    const removeRepos = [...this.#repos.keys()].filter((id) => !used.has(id));
+    for (const id of removeRepos) this.#repos.delete(id);
+
+    if (removePeople.length || removeRepos.length) await this.#db.save({ removePeople, removeRepos });
+  }
+
+  getSignals(options: { reach: 1 | 2; overlap: number; since: string }): Signal[] {
+    return this.#circle()
+      .filter((m) => m.isPick || (options.reach === 2 && m.overlap >= options.overlap))
+      .flatMap(({ person, isPick, overlap }) =>
+        person.events.flatMap(({ kind, at, detail, repoId }) => {
+          const repo = this.#repos.get(repoId);
+          return repo && at >= options.since ? [{ kind, at, detail, person, isPick, overlap, repo }] : [];
+        }),
+      );
   }
 }

@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Also the first part of the free address: circle-feed.<your-subdomain>.workers.dev
+  "name": "circle-feed",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  // Runs before every deploy, so a plain "npx wrangler deploy" is enough anywhere.
+  "build": { "command": "npx vite build" },
+  "assets": {
+    "directory": "dist",
+    // Everything else is served as plain files, which is free and unlimited.
+    "run_worker_first": ["/auth/*"]
+  }
+}

@@ -1,6 +1,7 @@
-// Everything that talks to GitHub. One endpoint (GraphQL), four queries.
+// Everything that talks to GitHub, straight from the visitor's browser.
+// One endpoint (GraphQL), four queries.
 
-const ENDPOINT = process.env.GITHUB_GRAPHQL_URL ?? 'https://api.github.com/graphql';
+const ENDPOINT = 'https://api.github.com/graphql';
 const RESERVE_POINTS = 200; // stop before the hourly budget is completely gone
 
 export interface Person {
@@ -38,7 +39,7 @@ export interface Activity {
 
 /** An error whose message is written for the person using the app. */
 export class GitHubError extends Error {
-  kind: 'auth' | 'rate' | 'too-big' | 'other';
+  kind: 'auth' | 'rate' | 'too-big' | 'network' | 'other';
   constructor(kind: GitHubError['kind'], message: string) {
     super(message);
     this.kind = kind;
@@ -52,35 +53,34 @@ interface GraphQLResponse {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export function hasToken(): boolean {
-  return Boolean(process.env.GITHUB_TOKEN?.trim());
+let token = '';
+
+export function setToken(value: string) {
+  token = value.trim();
 }
 
 async function request(query: string, variables: Record<string, unknown>, attempt = 1): Promise<any> {
-  if (!hasToken()) throw new GitHubError('auth', 'No GitHub token found. Add GITHUB_TOKEN to the .env file and restart.');
-
   let response: Response;
   try {
     response = await fetch(ENDPOINT, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${process.env.GITHUB_TOKEN!.trim()}`,
+        authorization: `Bearer ${token}`,
         'content-type': 'application/json',
-        'user-agent': 'circle-feed',
       },
       body: JSON.stringify({ query, variables }),
       signal: AbortSignal.timeout(30_000),
     });
-  } catch (error) {
-    if (attempt < 3) {
-      await sleep(attempt * 2000);
+  } catch {
+    if (attempt < 2) {
+      await sleep(1000);
       return request(query, variables, attempt + 1);
     }
-    throw new GitHubError('other', `Could not reach GitHub (${(error as Error).message}).`);
+    throw new GitHubError('network', 'Could not reach GitHub. Check your connection and try again.');
   }
 
   if (response.status === 401) {
-    throw new GitHubError('auth', 'GitHub rejected the token. It may have expired: create a new one and update .env.');
+    throw new GitHubError('auth', 'GitHub no longer accepts this sign-in. Sign in again.');
   }
 
   if (response.status === 403 || response.status === 429) {
@@ -222,7 +222,8 @@ function toActivity(login: string, user: any): Activity {
 
 /**
  * Recent stars, new repos and releases for a group of people in one request.
- * If GitHub finds the group too heavy, it is split in half and tried again.
+ * If GitHub finds the group too heavy, it is split in half and tried again. A browser can
+ * show that as a lost connection, so those are split too.
  * People GitHub no longer knows are left out of the result.
  */
 export async function getActivity(logins: string[]): Promise<{ activity: Activity[]; checkBudget: () => void }> {
@@ -249,7 +250,8 @@ export async function getActivity(logins: string[]): Promise<{ activity: Activit
     const activity = logins.flatMap((login, i) => (data[`u${i}`] ? [toActivity(login, data[`u${i}`])] : []));
     return { activity, checkBudget: () => checkBudget(data.rateLimit) };
   } catch (error) {
-    if (!(error instanceof GitHubError) || error.kind !== 'too-big') throw error;
+    const canSplit = error instanceof GitHubError && (error.kind === 'too-big' || error.kind === 'network');
+    if (!canSplit || (error.kind === 'network' && logins.length === 1)) throw error;
     // One person GitHub can't answer for shouldn't stop everyone else.
     if (logins.length === 1) return { activity: [], checkBudget: () => {} };
     const middle = Math.ceil(logins.length / 2);

@@ -60,7 +60,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
 
 /* ---------- Controls ---------- */
 
-button, .button, select, input[type=search] {
+button, .button, select, input[type=search], input[type=password] {
   width: 100%;
   height: var(--control);
   margin: 0;
@@ -98,7 +98,7 @@ select {
   text-overflow: ellipsis;
   cursor: pointer;
 }
-input[type=search]::placeholder { color: var(--muted); opacity: 1; }
+input::placeholder { color: var(--muted); opacity: 1; }
 input[type=search]::-webkit-search-cancel-button { display: none; }
 
 input[type=checkbox] {
@@ -111,7 +111,7 @@ input[type=checkbox] {
 
 /* iPhones zoom the page when a field has smaller text than this. */
 @media (pointer: coarse) {
-  select, input[type=search] { font-size: 16px; }
+  select, input[type=search], input[type=password] { font-size: 16px; }
 }
 
 /* ---------- Header ---------- */
@@ -178,6 +178,8 @@ output { font-variant-numeric: tabular-nums; }
 
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .field { display: grid; gap: 4px; }
+.with-button { display: flex; gap: 8px; }
+.with-button input { flex: 1; min-width: 0; }
 .check { display: flex; align-items: center; gap: 8px; min-height: 24px; font-size: 15px; cursor: pointer; }
 
 details { border-block: 1px solid var(--line); }
@@ -228,7 +230,7 @@ legend { margin-bottom: 8px; padding: 0; }
 
 /* ---------- Choosing people ---------- */
 
-#people-view, #setup-view { display: grid; gap: 24px; }
+#people-view, #sign-in-view { display: grid; gap: 24px; }
 #people-view > * { min-width: 0; }
 .intro { display: grid; gap: 4px; }
 .intro p { color: var(--muted); }
@@ -240,8 +242,6 @@ legend { margin-bottom: 8px; padding: 0; }
 #chosen span { color: var(--muted); }
 
 .picker { display: grid; gap: 8px; }
-#find { display: flex; gap: 8px; }
-#find input { flex: 1; min-width: 0; }
 #find-message:empty { display: none; }
 
 #candidates label { display: flex; align-items: center; gap: 12px; height: 56px; border-bottom: 1px solid var(--line); cursor: pointer; }
@@ -260,8 +260,7 @@ legend { margin-bottom: 8px; padding: 0; }
   background: var(--page);
 }
 
-#setup-view ol { display: grid; gap: 12px; padding-left: 24px; }
-code { font-size: 14px; }
+#sign-in-view .button { margin-bottom: 4px; }
 
 @media (max-width: 359px) {
   h1 { font-size: 18px; }
@@ -273,4 +272,5 @@ code { font-size: 14px; }
   .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .save-bar { grid-template-columns: auto auto; justify-content: start; }
+  #sign-in-view .button { justify-self: start; }
 }
