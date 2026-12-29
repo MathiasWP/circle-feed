@@ -35,7 +35,7 @@ export interface World {
 export const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
 
 export async function startFakeGitHub(world: World) {
-  const control = { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200, delay: 0 };
+  const control = { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200, delay: 0, tooSlowFor: [] as string[], unanswerable: [] as string[] };
 
   const repo = (r: FakeRepo) => ({
     __typename: 'Repository',
@@ -89,6 +89,10 @@ export async function startFakeGitHub(world: World) {
     if (control.delay) await new Promise((r) => setTimeout(r, control.delay));
     if (control.status !== 200) return res.writeHead(control.status).end('{}');
     if ((query.match(/u\d+: user/g) ?? []).length > control.maxUsersPerQuery) return res.writeHead(502).end();
+    const asked = Object.values(variables ?? {}) as string[];
+    const isFull = query.includes('active: repositories');
+    if (isFull && asked.some((login) => control.tooSlowFor.includes(login))) return res.writeHead(502).end();
+    if (query.includes('starredRepositories') && asked.some((l) => control.unanswerable.includes(l))) return void res.destroy();
     const result = await graphql({
       schema,
       source: query,
