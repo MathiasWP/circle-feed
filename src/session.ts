@@ -8,7 +8,9 @@ export const forgetToken = () => localStorage.removeItem(KEY);
 
 const MESSAGES: Record<string, string> = {
   access_denied: 'Sign-in was cancelled.',
-  not_configured: 'Sign-in is not set up on this site yet. See the deploy steps in the README, or use a token.',
+  no_keys: 'Sign-in is not set up on this site yet: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are missing.',
+  no_client_id: 'Sign-in is not set up on this site yet: GITHUB_CLIENT_ID is missing.',
+  no_client_secret: 'Sign-in is not set up on this site yet: GITHUB_CLIENT_SECRET is missing.',
 };
 
 /** Finishes sign-in if GitHub just sent the visitor back here. Returns a message if it failed. */

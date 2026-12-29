@@ -2,7 +2,7 @@ import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
 import { openDatabase } from '../src/db.ts';
-import { buildFeed, type FeedOptions } from '../src/feed.ts';
+import { buildFeed, peopleBehind, type FeedOptions } from '../src/feed.ts';
 import * as github from '../src/github.ts';
 import { Store } from '../src/store.ts';
 import { Sync } from '../src/sync.ts';
@@ -166,4 +166,13 @@ test('everything survives closing the page, and tidying removes what is out of r
 
   await store.clear();
   assert.deepEqual([store.getPicks(), store.lastSync, names(store, 2)], [[], 0, []]);
+});
+
+test('each person is listed once per repo, closest first', async () => {
+  const { store } = await synced('alice', 'bob');
+  const signals = store.getSignals({ reach: 2, overlap: 1, since: daysAgo(30) });
+  const { items } = buildFeed(signals, { ...defaults, kinds: ['star', 'created', 'release'] });
+  const people = (name: string) => peopleBehind(items.find((i) => i.repo.name === name)!);
+  assert.deepEqual(people('alice/own').map((p) => [p.login, p.kind]), [['alice', 'created']]);
+  assert.deepEqual(people('x/huge').map((p) => p.login), ['alice', 'bob']);
 });

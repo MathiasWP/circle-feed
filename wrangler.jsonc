@@ -4,6 +4,8 @@
   "name": "circle-feed",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
+  // Keeps variables that were added in the Cloudflare dashboard.
+  "keep_vars": true,
   // Runs before every deploy, so a plain "npx wrangler deploy" is enough anywhere.
   "build": { "command": "npx vite build" },
   "assets": {

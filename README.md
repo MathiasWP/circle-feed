@@ -48,7 +48,7 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **What it reads.** For each person: their 30 latest stars, 5 newest repos, and the latest release of the 5 repos they pushed to last. Results are kept for a year, so the feed's history grows over time.
 
-**When it updates.** When you save your picks, when you press Update, and when you open the page and the last update is over 12 hours old. The page has to stay open while it updates. If you close it, it carries on next time.
+**When it updates.** When you save your picks, when you press Update, and when you open the page and the last update is over 12 hours old. The page has to stay open while it updates. If you close it or lose your connection, it carries on when you come back.
 
 **How far out.** The slider goes from your picks only, to people followed by at least 5, 4, 3 or 2 of your picks, to anyone they follow.
 

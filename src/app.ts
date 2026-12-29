@@ -1,7 +1,7 @@
 // The page: sign-in, the feed, and choosing people.
 
 import { openDatabase } from './db.ts';
-import { buildFeed, type FeedItem } from './feed.ts';
+import { buildFeed, peopleBehind, type FeedItem } from './feed.ts';
 import { getFollowing, GitHubError, lookUpPerson, setToken, type EventKind, type Person } from './github.ts';
 import { finishSignIn, forgetToken, getToken, saveToken } from './session.ts';
 import { Store } from './store.ts';
@@ -71,14 +71,19 @@ function onSyncChange() {
   if (error) setStatus(explain(error), true);
   if (location.hash === '#people' || !getToken()) return;
 
-  const isReading = window.scrollY > 200;
-  const isDue = step !== lastStep || Date.now() - lastFeedUpdate > 8000;
-  if (!isReading && (!running || isDue)) {
-    lastStep = step;
-    lastFeedUpdate = Date.now();
-    showFeed();
-  }
+  if (running && step === lastStep && Date.now() - lastFeedUpdate < 8000) return;
+  lastStep = step;
+  lastFeedUpdate = Date.now();
+  if (isReading()) hasNews = true;
+  else showFeed();
 }
+
+// Never move the list while someone is reading it. New results wait until they scroll back up.
+let hasNews = false;
+const isReading = () => window.scrollY > 200;
+window.addEventListener('scroll', () => {
+  if (hasNews && !isReading() && !$('feed-view').hidden) showFeed();
+}, { passive: true });
 
 function showStatus() {
   const { running, step, done, total } = sync.status;
@@ -97,6 +102,16 @@ function syncIfOld() {
 
 $('sync').onclick = () => void sync.start();
 setInterval(syncIfOld, HOUR);
+
+// Phones cut the connection when the screen locks or you switch app. Carry on when you're back.
+function resume() {
+  if (document.visibilityState !== 'visible' || !getToken()) return;
+  const { error } = sync.status;
+  if (error instanceof GitHubError && error.kind === 'network') void sync.start();
+  else syncIfOld();
+}
+document.addEventListener('visibilitychange', resume);
+window.addEventListener('online', resume);
 
 // ---------- Filters ----------
 
@@ -214,9 +229,10 @@ function personLink({ login }: { login: string }) {
 
 /** "Created by alice, starred by bob, carol and 3 others, 2 days ago" */
 function why(item: FeedItem) {
+  const everyone = peopleBehind(item);
   const text = el('span');
   for (const kind of KINDS) {
-    const people = item.people.filter((p) => p.kind === kind);
+    const people = everyone.filter((p) => p.kind === kind);
     if (!people.length) continue;
     const tag = kind === 'release' && people[0].detail;
     const verb = tag ? `${tag} ${VERBS[kind]}` : VERBS[kind];
@@ -232,7 +248,7 @@ function why(item: FeedItem) {
     if (others) text.append(` and ${plural(others, 'other')}`);
   }
   text.append(', ', el('span', { className: 'when' }, ago(item.latest)));
-  const faces = item.people.slice(0, 3).map((p) => el('img', { src: p.avatarUrl, alt: '', loading: 'lazy' }));
+  const faces = everyone.slice(0, 3).map((p) => el('img', { src: p.avatarUrl, alt: '', loading: 'lazy' }));
   return el('div', { className: 'why split small' }, text, el('div', { className: 'faces' }, ...faces));
 }
 
@@ -267,6 +283,7 @@ function repoRow(item: FeedItem) {
 }
 
 function showFeed() {
+  hasNews = false;
   const { reach, overlap } = currentReach();
   const days = Number(field('days').value);
   const signals = store.getSignals({ reach, overlap, since: new Date(Date.now() - days * 24 * HOUR).toISOString() });
@@ -400,6 +417,8 @@ $('find').onsubmit = async (event) => {
 $('save').onclick = async () => {
   try {
     await store.setPicks([...chosen.values()]);
+    // Browsers may clear a site's data after a while. This asks them to keep the picks.
+    void navigator.storage?.persist?.().catch(() => {});
     void sync.start();
     location.hash = '';
   } catch (error) {
@@ -432,6 +451,7 @@ function showView(view: 'sign-in' | 'people' | 'feed') {
 }
 
 function showSignIn(message: string | null) {
+  following = null; // the next person to sign in may be someone else
   showView('sign-in');
   setStatus(message ?? '', Boolean(message));
 }
