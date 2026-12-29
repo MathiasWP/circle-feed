@@ -1,19 +1,13 @@
 /*
   The design in short:
-  - black, white and true greys. Colour only comes from people's faces and language dots
+  - black, white and true greys. Colour comes from the repos and people themselves
   - hairlines and space separate things, not boxes
   - text starts at one edge, numbers and times end at the other
   - spacing is a multiple of 4px, and motion is short and plain
-  - numbers are monospaced with faint units, and only fresh ones get a colour
-
-  Many of the small details are inspired by Anthony Fu's work: github.com/antfu/design
 */
 @import '@fontsource-variable/mona-sans';
-@import '@fontsource/monaspace-neon/latin-400.css';
 
 html { color-scheme: light dark; }
-html.light { color-scheme: light; }
-html.dark { color-scheme: dark; }
 
 :root {
   --ink: light-dark(#111111, #f0f0f0);
@@ -25,10 +19,7 @@ html.dark { color-scheme: dark; }
   --line: #99999933;
   --edge: #99999966;
   --fill: #9999991c;
-  --dots: #88888840;
-  --fresh: light-dark(#1a7f37, #56d364);
   --bad: light-dark(#b3261e, #f2a49d);
-  --mono: 'Monaspace Neon', ui-monospace, monospace;
   --ease: cubic-bezier(.2, 0, 0, 1);
   --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' fill='none' stroke='%23808080' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.5 3 3 3-3'/%3E%3C/svg%3E");
 }
@@ -89,11 +80,6 @@ button:disabled { cursor: default; }
 .icon { position: relative; width: 44px; padding: 0; color: var(--ink); }
 .icon svg { width: 20px; height: 20px; opacity: .75; transition: opacity .15s; }
 .icon:active svg { opacity: 1; }
-header .icon { width: 40px; }
-#theme:has(+ #sync[hidden] + #people-link[hidden] + #sign-out[hidden]) { margin-right: -10px; }
-#theme path { fill: currentColor; stroke: none; }
-#theme svg { transition: rotate .4s var(--ease), opacity .15s; }
-html:is(.dark, .light) #theme svg { rotate: 180deg; }
 @media (hover: hover) {
   button:enabled:hover, .button:hover { background: var(--fill); }
   .icon:enabled:hover { background: none; }
@@ -138,10 +124,6 @@ select {
   cursor: pointer;
 }
 
-/* Numbers, with their unit a step quieter. */
-.num { font: 400 12px/1 var(--mono); letter-spacing: -.02em; }
-.num i { margin-left: 1px; font-style: normal; opacity: .6; }
-
 /* ---------- Header ---------- */
 
 header {
@@ -153,10 +135,8 @@ header {
   height: 56px;
   margin: 0 -20px;
   padding: 0 20px;
-  background: color-mix(in srgb, var(--page) 82%, transparent);
+  background: var(--page);
   box-shadow: inset 0 -1px var(--line);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
 }
 h1 { flex: none; font-size: 15px; letter-spacing: -.005em; }
 h1 a { text-decoration: none; }
@@ -180,8 +160,7 @@ h1 a { text-decoration: none; }
 
 .reach { padding: 20px 0 8px; }
 .reach p { display: flex; justify-content: space-between; gap: 16px; color: var(--muted); }
-.reach b { flex: none; color: var(--ink); font-weight: 500; }
-.reach .num { font-size: 14px; }
+.reach b { flex: none; color: var(--ink); font-variant-numeric: tabular-nums; }
 
 .rail { --reach: 0px; position: relative; margin-top: 8px; padding: 8px 0 26px; cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .rail.dragging { cursor: grabbing; }
@@ -214,6 +193,7 @@ h1 a { text-decoration: none; }
 .tabs input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
 .tabs label:has(:focus-visible) { outline: 2px solid var(--ink); border-radius: 4px; }
 .controls .icon { margin-right: -12px; }
+#order { padding: 12px 0 0; color: var(--muted); font-size: 14px; line-height: 20px; text-wrap: pretty; }
 #filter-count { position: absolute; top: 6px; right: 4px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--ink); color: var(--page); font-size: 11px; line-height: 16px; }
 
 dialog {
@@ -251,30 +231,35 @@ dialog[open]::backdrop { opacity: 1; }
 
 /* ---------- Feed ---------- */
 
-.day { position: sticky; top: 56px; z-index: 2; margin: 0 -20px; padding: 14px 20px 10px; background: var(--page); color: var(--muted); font-size: 13px; line-height: 18px; box-shadow: inset 0 -1px var(--line); }
+#feed { scroll-margin-top: 55px; }
+.heading { position: sticky; top: 56px; z-index: 2; margin: 0 -20px; padding: 14px 20px 10px; background: var(--page); font-weight: 600; box-shadow: inset 0 -1px var(--line); }
 
-.item { position: relative; isolation: isolate; padding: 20px 0; scroll-margin: 100px 0 24px; }
-.item + .item, .item + .day { border-top: 1px solid var(--line); }
+.item { position: relative; isolation: isolate; padding: 24px 0; scroll-margin: 100px 0 24px; }
+.item + .item, .item + .heading { border-top: 1px solid var(--line); }
 
-.title { display: flex; align-items: baseline; gap: 16px; }
-.repo { flex: 1; min-width: 0; color: var(--muted); font-size: 17px; line-height: 24px; letter-spacing: -.01em; overflow-wrap: anywhere; text-decoration: none; }
-.repo b { color: var(--ink); }
-.repo:visited b { color: var(--muted); }
-.title span { display: flex; flex: none; align-items: center; gap: 5px; color: var(--muted); }
-.title svg { width: 13px; height: 13px; stroke-width: 1.4; }
+.head { display: flex; align-items: center; gap: 12px; }
+.head > div { flex: 1; min-width: 0; }
+.logo { flex: none; width: 44px; height: 44px; border-radius: 10px; }
+.repo { display: block; font-size: 18px; font-weight: 600; line-height: 24px; letter-spacing: -.015em; overflow-wrap: anywhere; text-decoration: none; }
+.repo:visited { color: var(--muted); }
+.head p { color: var(--muted); font-size: 14px; line-height: 18px; }
+.stars { display: flex; flex: none; align-self: flex-start; align-items: center; gap: 4px; font-size: 14px; font-weight: 500; line-height: 24px; font-variant-numeric: tabular-nums; }
+.stars svg { width: 14px; height: 14px; color: var(--muted); }
 
-.description { display: -webkit-box; overflow: hidden; margin-top: 4px; color: var(--soft); overflow-wrap: anywhere; text-wrap: pretty; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.description { display: -webkit-box; overflow: hidden; margin-top: 12px; color: var(--soft); font-size: 16px; line-height: 23px; overflow-wrap: anywhere; text-wrap: pretty; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.picture { width: 100%; margin-top: 14px; aspect-ratio: 2 / 1; border-radius: 12px; outline: 1px solid var(--line); outline-offset: -1px; }
+.no-pictures .picture { display: none; }
 
-.facts { display: flex; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 13px; line-height: 20px; white-space: nowrap; }
+.facts { display: flex; gap: 16px; margin-top: 12px; color: var(--muted); font-size: 14px; line-height: 20px; white-space: nowrap; }
 .facts span { display: flex; flex: none; align-items: center; gap: 6px; }
 .facts .topics { display: block; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.facts a { position: relative; z-index: 1; flex: 0 1 auto; overflow: hidden; margin: -8px 0; padding: 8px 0; color: var(--ink); text-overflow: ellipsis; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
 
-.who { display: flex; gap: 8px; margin-top: 12px; color: var(--muted); font-size: 13px; line-height: 20px; }
+.who { display: flex; gap: 8px; margin-top: 14px; color: var(--muted); font-size: 14px; line-height: 20px; }
 .who p { flex: 1; overflow-wrap: anywhere; }
-.who a { position: relative; z-index: 1; padding: 6px 0; color: var(--ink); text-decoration: none; }
-.who time { flex: none; margin-left: 8px; line-height: 20px; }
-.who time.fresh { color: var(--fresh); }
+.who a { position: relative; z-index: 1; padding: 6px 0; color: var(--ink); font-weight: 500; text-decoration: none; }
+.who time { flex: none; margin-left: 8px; font-variant-numeric: tabular-nums; }
 .who .faces img { width: 20px; height: 20px; }
 .who .faces img + img { margin-left: -6px; }
 
@@ -290,16 +275,13 @@ dialog[open]::backdrop { opacity: 1; }
 }
 .item.fresh { animation: appear .25s; }
 
-/* Opening a page, its parts settle in one after another. Refreshing never does this. */
-.settling > *, .settling .item, .settling .reach, .settling .controls { animation: settle .5s var(--ease) both; animation-delay: calc(var(--i, 0) * 45ms); }
-
 #empty { display: grid; gap: 16px; justify-items: start; padding: 32px 0; color: var(--muted); }
 #more { width: 100%; margin-top: 8px; }
 
 .placeholder { padding: 24px 0; }
 .placeholder + .placeholder { border-top: 1px solid var(--line); }
 .placeholder i { display: block; width: 88%; height: 10px; margin-top: 12px; border-radius: 3px; background: var(--fill); animation: breathe 1.2s ease-in-out infinite alternate; }
-.placeholder i:nth-child(1) { width: 46%; height: 14px; margin-top: 0; }
+.placeholder i:nth-child(1) { width: 44px; height: 44px; margin-top: 0; border-radius: 10px; }
 .placeholder i:nth-child(3) { width: 64%; }
 .placeholder i:nth-child(4) { width: 34%; margin-top: 18px; }
 
@@ -348,7 +330,7 @@ dialog[open]::backdrop { opacity: 1; }
 #candidates input:checked { border-color: var(--ink); background: var(--ink); }
 #candidates input:checked::after { width: 12px; height: 12px; background: var(--page); mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 6.5 2.5 2.5 4.5-5.5'/%3E%3C/svg%3E"); content: ''; }
 #candidates .placeholder { height: 60px; padding: 12px 0; }
-#candidates .placeholder i:nth-child(1) { width: 32%; height: 12px; margin-top: 4px; }
+#candidates .placeholder i:nth-child(1) { width: 32%; height: 12px; margin-top: 4px; border-radius: 3px; }
 #candidates .placeholder i:nth-child(2) { width: 22%; margin-top: 8px; }
 #candidates .placeholder i:nth-child(n + 3) { display: none; }
 
@@ -357,9 +339,6 @@ body:has(#people-view:not([hidden])) { padding-bottom: 0; }
 .save-bar > * { height: 48px; }
 
 /* ---------- Signing in ---------- */
-
-#sign-in-view { position: relative; }
-#sign-in-view::before { position: absolute; inset: 0 -20px auto; z-index: -1; height: 420px; background: radial-gradient(var(--dots) 1px, transparent 1px) 4px 4px / 16px 16px; mask: radial-gradient(circle at 56px 108px, #000, transparent 340px); content: ''; }
 
 .mark { display: block; width: 72px; height: 72px; margin-top: 72px; stroke-width: 1.3; }
 .mark circle:nth-child(1) { opacity: .2; }
@@ -381,13 +360,7 @@ summary::-webkit-details-marker { display: none; }
 @keyframes spin { to { transform: rotate(1turn); } }
 @keyframes breathe { to { opacity: .45; } }
 @keyframes appear { from { opacity: 0; } }
-@keyframes settle { from { opacity: 0; translate: 0 10px; } }
-
-/* Light and dark change as a circle, so the usual cross-fade steps aside. */
 ::view-transition-group(root) { animation-duration: .2s; }
-.changing-theme::view-transition-old(root), .changing-theme::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
-.changing-theme::view-transition-new(root) { z-index: 1; }
-.changing-theme.closing::view-transition-old(root) { z-index: 2; }
 
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after, ::backdrop { transition-duration: .01ms !important; transition-delay: 0s !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }

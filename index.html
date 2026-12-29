@@ -10,7 +10,6 @@
   <meta name="theme-color" content="#111111" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/src/style.css">
   <script type="module" src="/src/app.ts"></script>
 </head>
@@ -18,9 +17,6 @@
   <header>
     <h1><a href="#">Circle Feed</a></h1>
     <span id="status" role="status"></span>
-    <button id="theme" class="icon" type="button" aria-label="Switch between light and dark" title="Light or dark (d)">
-      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="M10 4a6 6 0 0 1 0 12z"/></svg>
-    </button>
     <button id="sync" class="icon" type="button" aria-label="Update" title="Update (r)" hidden>
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.76-4.24L16 7.5M16 3.75V7.5h-3.75"/></svg>
     </button>
@@ -43,8 +39,8 @@
 
       <div class="controls">
         <fieldset class="tabs" aria-label="Sort by">
-          <label><input type="radio" name="sort" value="best" checked>Best</label>
-          <label><input type="radio" name="sort" value="new">Newest</label>
+          <label><input type="radio" name="sort" value="best" checked>Top</label>
+          <label><input type="radio" name="sort" value="new">Latest</label>
         </fieldset>
         <select name="days" aria-label="Period">
           <option value="7">Last week</option>
@@ -57,6 +53,8 @@
           <b id="filter-count" hidden></b>
         </button>
       </div>
+
+      <p id="order"></p>
 
       <dialog id="sheet" aria-labelledby="sheet-title">
         <div class="sheet-title">
@@ -88,6 +86,7 @@
           <label>Repos they create <input type="checkbox" role="switch" name="created" checked></label>
           <label>New releases <input type="checkbox" role="switch" name="release"></label>
           <label>Repos I've already starred <input type="checkbox" role="switch" name="alreadyStarred"></label>
+          <label>Pictures <input type="checkbox" role="switch" name="pictures" checked></label>
         </div>
         <button id="close-filters" class="primary" type="button">Done</button>
       </dialog>

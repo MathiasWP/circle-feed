@@ -35,6 +35,7 @@ export interface FeedItem {
 export interface FeedPerson {
   login: string;
   avatarUrl: string;
+  isPick: boolean;
   kind: EventKind;
   detail: string | null;
 }
@@ -58,9 +59,10 @@ function strongest(signals: Signal[], now: number) {
 
 /** Who is behind a repo. Worked out when it is shown, since most of a long feed never is. */
 export function peopleBehind(item: FeedItem, now = Date.now()): FeedPerson[] {
-  return strongest(item.signals, now).map(({ signal: { person, kind, detail } }) => ({
+  return strongest(item.signals, now).map(({ signal: { person, isPick, kind, detail } }) => ({
     login: person.login,
     avatarUrl: person.avatarUrl,
+    isPick,
     kind,
     detail,
   }));

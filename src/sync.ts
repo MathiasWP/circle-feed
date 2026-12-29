@@ -5,11 +5,18 @@ import type { Store } from './store.ts';
 
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
+/** How long before someone is worth checking again. Asking for an update is less patient. */
+const PATIENCE = {
+  automatic: { picks: HOUR, circle: 12 * HOUR },
+  asked: { picks: 5 * MINUTE, circle: 6 * HOUR },
+};
+
 const MAX_BATCH = 10;
 const MAX_FOLLOWING = 1000; // read per pick
 
 export interface SyncStatus {
   running: boolean;
+  quiet: boolean; // started by itself, so no need to draw attention to it
   step: string;
   done: number;
   total: number;
@@ -20,7 +27,7 @@ export interface SyncStatus {
 }
 
 const IDLE: SyncStatus = {
-  running: false, step: '', done: 0, total: 0, progress: 0, checked: 0, waiting: false, error: null,
+  running: false, quiet: false, step: '', done: 0, total: 0, progress: 0, checked: 0, waiting: false, error: null,
 };
 
 /** Where each step starts and ends on the progress bar. Most of the time goes to the last one. */
@@ -45,20 +52,39 @@ export class Sync {
   #store: Store;
   #onChange: () => void;
   #again = false;
+  #overlap: () => number;
 
-  constructor(store: Store, onChange: () => void = () => {}) {
+  /** `overlap` says how far out the feed reaches now, since nobody further is worth checking. */
+  constructor(store: Store, onChange: () => void = () => {}, overlap: () => number = () => 1) {
+    this.#overlap = overlap;
     this.#store = store;
     this.#onChange = onChange;
     setWaitListener((waiting) => this.#update({ waiting }));
   }
 
-  /** Starts a sync. If one is running, another follows it, to catch changed picks. */
-  async start(): Promise<void> {
+  /** Starts a sync you asked for. If one is running, another follows it, to catch changed picks. */
+  start() {
+    return this.#start(false);
+  }
+
+  /** Catches up in the background, if anyone is due and GitHub's limit allows it. */
+  async catchUp(quiet = true) {
+    const { picks, circle } = PATIENCE.automatic;
+    const now = Date.now();
+    const isDue =
+      this.#store.picksToExpand(now - 24 * HOUR).length ||
+      this.#store.peopleToSync(now - picks, Infinity).length ||
+      this.#store.peopleToSync(now - circle, this.#overlap()).length;
+    if (isDue && !this.status.running && now > this.#store.pausedUntil) await this.#start(quiet);
+  }
+
+  async #start(quiet: boolean): Promise<void> {
     if (this.status.running) {
       this.#again = true;
+      this.#update({ quiet: this.status.quiet && quiet });
       return;
     }
-    this.#update({ ...IDLE, running: true, step: 'Checking your picks' });
+    this.#update({ ...IDLE, running: true, quiet, step: 'Checking your picks' });
     let error: Error | null = null;
     try {
       await onlyOneTab(async () => {
@@ -72,15 +98,17 @@ export class Sync {
       });
     } catch (reason) {
       error = reason as Error;
+      if (error instanceof GitHubError && error.until) await this.#store.setPausedUntil(error.until).catch(() => {});
     }
     this.#update({ running: false, waiting: false, error });
   }
 
   async #run() {
     const now = Date.now();
+    const patience = this.status.quiet ? PATIENCE.automatic : PATIENCE.asked;
 
     // Your picks first, so there is something to read quickly.
-    const due = new Set(this.#store.peopleToSync(now - 5 * MINUTE));
+    const due = new Set(this.#store.peopleToSync(now - patience.picks, Infinity));
     const picks = this.#store.getPicks().map((p) => p.login);
     await this.#checkPicks(picks.filter((login) => due.has(login)));
 
@@ -91,7 +119,7 @@ export class Sync {
       this.#advance(1);
     }
 
-    await this.#checkCrowd(this.#store.peopleToSync(now - HOUR));
+    await this.#checkCrowd(this.#store.peopleToSync(now - patience.circle, this.#overlap()));
   }
 
   /** Picks are few and matter most, so ask about each one separately and all at once. */

@@ -19,6 +19,9 @@ export interface FakeRepo {
   createdDaysAgo?: number;
   isPrivate?: boolean;
   starredByMe?: boolean;
+  website?: string;
+  picture?: string;
+  pushedDaysAgo?: number;
   release?: { tag: string; daysAgo: number };
 }
 export interface FakeUser {
@@ -41,6 +44,12 @@ export async function startFakeGitHub(world: World) {
     __typename: 'Repository',
     id: `id:${r.name}`,
     nameWithOwner: r.name,
+    owner: { __typename: 'User', avatarUrl: `https://avatars.githubusercontent.com/${r.name.split('/')[0]}` },
+    homepageUrl: r.website ?? '',
+    usesCustomOpenGraphImage: Boolean(r.picture),
+    openGraphImageUrl: r.picture ?? 'https://opengraph.githubassets.com/x',
+    pushedAt: daysAgo(r.pushedDaysAgo ?? 1),
+    isArchived: false,
     description: r.description ?? null,
     stargazerCount: r.stars ?? 10,
     createdAt: daysAgo(r.createdDaysAgo ?? 400),

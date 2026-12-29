@@ -48,7 +48,7 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **What it reads.** For each person: their 30 latest stars, 5 newest repos, and the latest release of the 5 repos they pushed to last. Results are kept for a year, so the feed's history grows over time.
 
-**When it updates.** When you save your picks, when you press Update, and when you open the page and the last update is over 12 hours old. The page has to stay open while it updates. If you close it or lose your connection, it carries on when you come back.
+**When it updates.** When you save your picks or press Update. It also catches up quietly when you open the page: picks after an hour, everyone else after 12. Only people within the distance you chose are checked. The page has to stay open meanwhile, and it carries on where it left off if it was cut short.
 
 **How far out.** Drag along the line of faces to go from your picks only, to people followed by at least 5, 4, 3 or 2 of your picks, to anyone they follow.
 
@@ -58,7 +58,7 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **Privacy.** Signing in asks for no permissions, so GitHub only allows reading public information. The access token goes to the visitor's browser and is not stored on the server. Signing out removes the token, picks and feed from the browser. Picks don't follow you to another browser or device.
 
-**Shortcuts.** `j` and `k` move between repos and Enter opens one. `/` searches, `r` updates and `d` switches between light and dark.
+**Shortcuts.** `j` and `k` move between repos and Enter opens one. `/` searches and `r` updates.
 
 ## Code
 
@@ -70,10 +70,9 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 | `src/sync.ts` | Decides who to check, and when |
 | `src/store.ts`, `src/db.ts` | What the app knows, saved in the browser |
 | `src/feed.ts` | Ranking and filters |
-| `src/theme.ts`, `public/theme.js` | Light and dark |
 | `src/session.ts` | Signing in, browser side |
 | `worker/index.ts` | Signing in, server side |
 
-The fonts are [Mona Sans](https://github.com/github/mona-sans) and [Monaspace](https://github.com/githubnext/monaspace), and many small design details are inspired by [Anthony Fu's design layer](https://github.com/antfu/design).
+The font is [Mona Sans](https://github.com/github/mona-sans).
 
 Run the tests with `npm test` and `npm run check`. They use a pretend GitHub built from GitHub's published schema.
