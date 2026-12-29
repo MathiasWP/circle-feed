@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Circle Feed</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1><a href="#">Circle Feed</a></h1>
+    <a class="button" id="people-link" href="#people">People</a>
+    <button id="sync" type="button">Update</button>
+  </header>
+  <p id="status" class="small" role="status"></p>
+
+  <main id="feed-view" hidden>
+    <form id="filters">
+      <div class="distance">
+        <div>
+          <label for="reach">How far out</label>
+          <output id="reach-count" for="reach"></output>
+        </div>
+        <div class="slider">
+          <div class="ticks" id="ticks" aria-hidden="true"></div>
+          <input id="reach" type="range" min="0" max="1" value="0" aria-describedby="reach-text">
+        </div>
+        <p id="reach-text" class="small"></p>
+      </div>
+
+      <div class="grid two">
+        <label class="field"><span class="small">Sort by</span>
+          <select name="sort">
+            <option value="best">Best match</option>
+            <option value="new">Newest</option>
+          </select>
+        </label>
+        <label class="field"><span class="small">Period</span>
+          <select name="days">
+            <option value="7">Last week</option>
+            <option value="30" selected>Last month</option>
+            <option value="90">Last 3 months</option>
+            <option value="365">Last year</option>
+          </select>
+        </label>
+      </div>
+
+      <details>
+        <summary>Filters <span id="filter-count" class="small"></span></summary>
+        <div class="panel">
+          <div class="grid">
+            <label class="field"><span class="small">Contains</span>
+              <input name="search" type="search" placeholder="Word or topic">
+            </label>
+            <label class="field"><span class="small">Language</span>
+              <select name="language"><option value="">Any</option></select>
+            </label>
+            <label class="field"><span class="small">Star count</span>
+              <select name="maxStars">
+                <option value="0">Any</option>
+                <option value="500">Under 500</option>
+                <option value="5000">Under 5,000</option>
+                <option value="25000">Under 25,000</option>
+              </select>
+            </label>
+            <label class="field"><span class="small">Repo age</span>
+              <select name="createdWithin">
+                <option value="0">Any</option>
+                <option value="90">Under 3 months</option>
+                <option value="365">Under a year</option>
+                <option value="1095">Under 3 years</option>
+              </select>
+            </label>
+          </div>
+          <fieldset>
+            <legend class="small">Show</legend>
+            <div class="grid">
+              <label class="check"><input type="checkbox" name="star" checked> New stars</label>
+              <label class="check"><input type="checkbox" name="created" checked> New repos</label>
+              <label class="check"><input type="checkbox" name="release"> Releases</label>
+              <label class="check"><input type="checkbox" name="alreadyStarred"> Already starred</label>
+            </div>
+          </fieldset>
+        </div>
+      </details>
+    </form>
+    <ol id="feed"></ol>
+    <div id="empty" hidden></div>
+    <button id="more" type="button" hidden>Show more</button>
+  </main>
+
+  <main id="people-view" hidden>
+    <div class="intro">
+      <h2>Whose taste do you trust?</h2>
+      <p>Pick around 5–10 people. The feed shows what they star and make, and can reach out to the people they follow.</p>
+    </div>
+    <ul id="chosen" aria-label="Chosen people"></ul>
+    <div class="picker">
+      <form id="find">
+        <input id="find-input" type="search" autocomplete="off" autocapitalize="off" spellcheck="false"
+          placeholder="Search, or type any username" aria-label="Search people you follow, or type any username">
+        <button id="add" hidden>Add</button>
+      </form>
+      <p id="find-message" class="small" role="status"></p>
+      <ul id="candidates"></ul>
+    </div>
+    <div class="save-bar">
+      <button id="save" type="button" class="primary">Save picks</button>
+      <a class="button" href="#">Cancel</a>
+    </div>
+  </main>
+
+  <main id="setup-view" hidden>
+    <div class="intro">
+      <h2>Add a GitHub token to get started</h2>
+      <p>The app needs a token to read public data from GitHub. It stays on this computer.</p>
+    </div>
+    <ol>
+      <li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a>.
+        Keep repository access on public repositories and add no extra permissions.</li>
+      <li>Copy <code>.env.example</code> to <code>.env</code> and paste the token after <code>GITHUB_TOKEN=</code></li>
+      <li>Restart the app and reload this page.</li>
+    </ol>
+  </main>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "circle-feed",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A feed of GitHub repos found by the people you choose, and the people they follow",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test test/*.test.ts",
+    "check": "tsc"
+  },
+  "devDependencies": {
+    "@octokit/graphql-schema": "^16.0.0",
+    "@types/node": "^26.6.12",
+    "graphql": "^17.2.0",
+    "typescript": "^7.1.2"
+  }
+}

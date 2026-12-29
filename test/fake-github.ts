@@ -1,0 +1,110 @@
+// A pretend GitHub that runs queries against GitHub's real, published schema.
+// A query with a wrong field or argument fails here just as it would there.
+
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { buildSchema, graphql } from 'graphql';
+import { schema as github } from '@octokit/graphql-schema';
+
+// The schema itself has a deprecation mismatch that the library is strict about.
+const schema = buildSchema(github.idl, { assumeValid: true });
+
+export interface FakeRepo {
+  name: string;
+  stars?: number;
+  language?: string;
+  color?: string;
+  topics?: string[];
+  description?: string;
+  createdDaysAgo?: number;
+  isPrivate?: boolean;
+  starredByMe?: boolean;
+  release?: { tag: string; daysAgo: number };
+}
+export interface FakeUser {
+  name?: string;
+  follows?: string[];
+  stars?: [repo: string, daysAgo: number][];
+}
+export interface World {
+  viewer: string;
+  users: Record<string, FakeUser>;
+  repos: FakeRepo[];
+}
+
+export const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+
+export async function startFakeGitHub(world: World) {
+  const control = { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200, delay: 0 };
+
+  const repo = (r: FakeRepo) => ({
+    __typename: 'Repository',
+    id: `id:${r.name}`,
+    nameWithOwner: r.name,
+    description: r.description ?? null,
+    stargazerCount: r.stars ?? 10,
+    createdAt: daysAgo(r.createdDaysAgo ?? 400),
+    isPrivate: r.isPrivate ?? false,
+    viewerHasStarred: r.starredByMe ?? false,
+    primaryLanguage: r.language ? { name: r.language, color: r.color ?? '#3178c6' } : null,
+    repositoryTopics: { nodes: (r.topics ?? []).map((name) => ({ topic: { name } })) },
+    latestRelease: r.release ? { tagName: r.release.tag, publishedAt: daysAgo(r.release.daysAgo) } : null,
+  });
+
+  const user = (login: string): any => {
+    const found = Object.keys(world.users).find((k) => k.toLowerCase() === login.toLowerCase());
+    if (!found) return null;
+    const u = world.users[found];
+    return {
+      login: found,
+      name: u.name ?? null,
+      avatarUrl: `https://avatars.githubusercontent.com/${found}`,
+      following: ({ first, after }: { first: number; after?: string }) => {
+        const all = u.follows ?? [];
+        const start = Number(after ?? 0);
+        const end = start + first;
+        return {
+          totalCount: all.length,
+          nodes: all.slice(start, end).map(user),
+          pageInfo: { hasNextPage: end < all.length, endCursor: String(end) },
+        };
+      },
+      starredRepositories: ({ first }: { first: number }) => ({
+        edges: [...(u.stars ?? [])]
+          .sort((a, b) => a[1] - b[1])
+          .slice(0, first)
+          .map(([name, days]) => ({ starredAt: daysAgo(days), node: repo(world.repos.find((r) => r.name === name)!) })),
+      }),
+      repositories: ({ first }: { first: number }) => ({
+        nodes: world.repos.filter((r) => r.name.startsWith(`${found}/`)).slice(0, first).map(repo),
+      }),
+    };
+  };
+
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { query, variables } = JSON.parse(body);
+    control.queries++;
+    if (control.delay) await new Promise((r) => setTimeout(r, control.delay));
+    if (control.status !== 200) return res.writeHead(control.status).end('{}');
+    if ((query.match(/u\d+: user/g) ?? []).length > control.maxUsersPerQuery) return res.writeHead(502).end();
+    const result = await graphql({
+      schema,
+      source: query,
+      variableValues: variables,
+      rootValue: {
+        user: ({ login }: { login: string }) => user(login),
+        viewer: () => user(world.viewer),
+        rateLimit: () => ({ remaining: control.remaining, resetAt: daysAgo(-0.02) }),
+      },
+    });
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    control,
+    close: () => server.close(),
+  };
+}
