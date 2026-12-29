@@ -1,13 +1,12 @@
 // Everything the app knows, held in memory and saved to the browser's database.
 
+import { habits, READ_FACTOR, SIZES, taste, trust, value, type Size, type Star } from './circle.ts';
 import type { Database } from './db.ts';
 import type { Activity, EventKind, Person, Repo } from './github.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
 const KEEP_DAYS = 366; // the longest period the feed offers
-const DATA_VERSION = 2; // raise it when repos gain new details, and everyone is read again once
-
-export const MAX_PEOPLE = 1500; // how many people the feed can reach, nearest first
+const DATA_VERSION = 3; // raise it when people or repos gain new details, and all are read again once
 
 export interface PersonRecord extends Person {
   key: string; // lowercase login
@@ -23,6 +22,8 @@ export interface Meta {
   picks: string[];
   lastSync: number;
   version?: number;
+  myStars?: { ids: string[]; at: number };
+  hidden?: string[]; // people you don't want in your circle
   pausedUntil?: number; // GitHub's limit was reached, so leave it alone until then
 }
 
@@ -35,14 +36,17 @@ export interface Signal {
   detail: string | null;
   person: Person;
   isPick: boolean;
-  overlap: number; // how many of your picks follow this person
+  weight: number; // how much this person counts, where a pick is 1
   repo: Repo;
 }
 
-interface Member {
-  key: string;
-  isPick: boolean;
-  overlap: number;
+/** Someone your picks follow, and why they rank where they do. */
+export interface Friend {
+  person: PersonRecord;
+  followedBy: PersonRecord[];
+  shared: number; // stars in common with you and your picks
+  trust: number;
+  value: number;
 }
 
 const toKey = (login: string) => login.toLowerCase();
@@ -52,7 +56,7 @@ export class Store {
   #people = new Map<string, PersonRecord>();
   #repos = new Map<string, Repo>();
   #meta: Meta = EMPTY;
-  #circle: Member[] | null = null; // worked out once, until picks or follows change
+  #friends: Friend[] | null = null; // worked out once, until something changes
 
   constructor(db: Database) {
     this.#db = db;
@@ -67,9 +71,9 @@ export class Store {
     this.#meta = meta ?? EMPTY;
     if (this.#meta.version !== DATA_VERSION) {
       this.#meta = { ...this.#meta, lastSync: 0, version: DATA_VERSION };
-      for (const [key, person] of this.#people) this.#people.set(key, { ...person, activitySyncedAt: 0 });
+      for (const [key, person] of this.#people) this.#people.set(key, { ...person, activitySyncedAt: 0, followingSyncedAt: 0 });
     }
-    this.#circle = null;
+    this.#friends = null;
   }
 
   async clear() {
@@ -96,12 +100,17 @@ export class Store {
   }
 
   /** Adds or refreshes someone's name and picture, keeping what is known about them. */
-  #remember({ login, name, avatarUrl }: Person): PersonRecord {
+  #remember({ login, name, avatarUrl, followers, starCount }: Person): PersonRecord {
     const key = toKey(login);
-    const known = this.#people.get(key) ?? {
+    const known: PersonRecord = this.#people.get(key) ?? {
+      login, name, avatarUrl,
       key, following: null, follows: [], problem: null, followingSyncedAt: 0, activitySyncedAt: 0, events: [],
     };
-    const person = { ...known, login, name, avatarUrl };
+    const person: PersonRecord = {
+      ...known, login, name, avatarUrl,
+      followers: followers ?? known.followers,
+      starCount: starCount ?? known.starCount,
+    };
     this.#people.set(key, person);
     return person;
   }
@@ -113,44 +122,82 @@ export class Store {
   async setPicks(people: Person[]) {
     const saved = people.map((p) => this.#remember(p));
     this.#meta = { ...this.#meta, picks: [...new Set(saved.map((p) => p.key))].sort() };
-    this.#circle = null;
+    this.#friends = null;
     await this.#db.save({ people: saved, meta: this.#meta });
   }
 
-  /** Your picks, then the people they follow, those followed by most picks first. */
-  #getCircle(): Member[] {
-    if (this.#circle) return this.#circle;
-    const picks = new Set(this.#meta.picks);
-    const overlaps = new Map<string, number>();
-    for (const pick of this.getPicks()) {
+  /** Everyone your picks follow, most valuable first. See circle.ts for how. */
+  getFriends(): Friend[] {
+    if (this.#friends) return this.#friends;
+    const picks = this.getPicks();
+    const skip = new Set([...this.#meta.picks, ...(this.#meta.hidden ?? [])]);
+    const followedBy = new Map<string, PersonRecord[]>();
+    for (const pick of picks) {
       for (const key of pick.follows) {
-        if (!picks.has(key)) overlaps.set(key, (overlaps.get(key) ?? 0) + 1);
+        if (skip.has(key)) continue;
+        const list = followedBy.get(key);
+        if (list) list.push(pick);
+        else followedBy.set(key, [pick]);
       }
     }
-    const others = [...overlaps]
-      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
-      .map(([key, overlap]) => ({ key, isPick: false, overlap }));
-    const nearest = this.getPicks().map(({ key }) => ({ key, isPick: true, overlap: 0 }));
-    this.#circle = [...nearest, ...others].filter((m) => this.#people.has(m.key)).slice(0, MAX_PEOPLE);
-    return this.#circle;
+
+    const liked = new Map<string, number>();
+    const like = (id: string, weight: number) => liked.set(id, (liked.get(id) ?? 0) + weight);
+    for (const pick of picks) for (const e of pick.events) if (e.kind === 'star') like(e.repoId, 1);
+    for (const id of this.#meta.myStars?.ids ?? []) like(id, 2);
+
+    const now = Date.now();
+    const judged = [...followedBy].flatMap(([key, by]) => {
+      const person = this.#people.get(key);
+      if (!person) return [];
+      const stars: Star[] = person.events.flatMap((e) => {
+        const repo = e.kind === 'star' && this.#repos.get(e.repoId);
+        return repo ? [{ at: e.at, repo }] : [];
+      });
+      return {
+        person,
+        followedBy: by,
+        trust: trust({ votes: by.map((p) => p.following), followers: person.followers, starCount: person.starCount }),
+        taste: taste(stars, liked),
+        // Not read yet: assume the middle, so they neither lead nor fall behind.
+        habits: person.activitySyncedAt ? habits(stars, now) : 0.5,
+      };
+    });
+
+    const tastes = judged.map((j) => j.taste.score).filter(Boolean);
+    const typical = tastes.reduce((sum, t) => sum + t, 0) / (tastes.length || 1) || 1;
+    this.#friends = judged
+      .map(({ person, followedBy, trust, taste, habits }) => ({
+        person, followedBy, trust, shared: taste.shared, value: value(trust, taste.score, typical, habits),
+      }))
+      .sort((a, b) => b.value - a.value || (a.person.key < b.person.key ? -1 : 1));
+    return this.#friends;
   }
 
-  /** How many people are in reach at each "followed by at least N" setting. */
-  circleSizes(): { picks: number; byOverlap: number[] } {
-    const picks = this.getPicks().length;
-    const others = this.#getCircle().filter((m) => !m.isPick);
-    const byOverlap = Array.from({ length: Math.min(picks, 5) }, (_, i) => others.filter((m) => m.overlap > i).length);
-    return { picks, byOverlap };
+  /** The friends who make it into a circle of this size. */
+  getCircle(size: Size): Friend[] {
+    return this.getFriends().slice(0, SIZES[size]);
   }
 
-  /** Up to `max` people at each distance: your picks, then those followed by `overlaps[i]` or more. */
-  peopleByDistance(overlaps: number[], max: number): Person[][] {
-    const rings: Person[][] = overlaps.map(() => []);
-    for (const { key, isPick, overlap } of this.#getCircle()) {
-      const ring = rings[isPick ? 0 : overlaps.findIndex((least, i) => i > 0 && overlap >= least)];
-      if (ring && ring.length < max) ring.push(this.#people.get(key)!);
-    }
-    return rings;
+  /** Keeps someone out of your circle, or lets everyone back in. */
+  async hide(login: string | null) {
+    this.#meta = { ...this.#meta, hidden: login ? [...(this.#meta.hidden ?? []), toKey(login)] : [] };
+    this.#friends = null;
+    await this.#db.save({ meta: this.#meta });
+  }
+
+  get hiddenCount() {
+    return this.#meta.hidden?.length ?? 0;
+  }
+
+  get myStarsAt() {
+    return this.#meta.myStars?.at ?? 0;
+  }
+
+  async setMyStars(ids: string[], at: number) {
+    this.#meta = { ...this.#meta, myStars: { ids, at } };
+    this.#friends = null;
+    await this.#db.save({ meta: this.#meta });
   }
 
   picksToExpand(syncedBefore: number): string[] {
@@ -158,15 +205,15 @@ export class Store {
   }
 
   /**
-   * People to check, most relevant first, so a sync that gets cut short did the useful part.
-   * Besides your picks, only those followed by at least `overlap` of them.
+   * People whose stars to read, picks first. For friends it goes by trust alone, which doesn't
+   * shift as stars come in, and reads some more than fit so the best of them can be chosen.
    */
-  peopleToSync(syncedBefore: number, overlap = 1): string[] {
-    return this.#getCircle()
-      .filter((m) => m.isPick || m.overlap >= overlap)
-      .map((m) => this.#people.get(m.key)!)
-      .filter((person) => person.activitySyncedAt < syncedBefore)
-      .map((person) => person.login);
+  peopleToSync(syncedBefore: number, size: Size): string[] {
+    const friends = [...this.getFriends()]
+      .sort((a, b) => b.trust - a.trust || (a.person.key < b.person.key ? -1 : 1))
+      .slice(0, SIZES[size] * READ_FACTOR)
+      .map((f) => f.person);
+    return [...this.getPicks(), ...friends].filter((p) => p.activitySyncedAt < syncedBefore).map((p) => p.login);
   }
 
   async saveFollowing(login: string, result: { total: number; people: Person[] } | null, now: number) {
@@ -183,7 +230,7 @@ export class Store {
         }
       : { ...person, problem: 'GitHub can no longer find this user', followingSyncedAt: now };
     this.#people.set(person.key, updated);
-    this.#circle = null;
+    this.#friends = null;
     await this.#db.save({ people: [...changed, updated] });
   }
 
@@ -219,6 +266,7 @@ export class Store {
     }
 
     for (const [id, repo] of repos) this.#repos.set(id, repo);
+    this.#friends = null;
     await this.#db.save({ people, repos: [...repos.values()] });
   }
 
@@ -236,16 +284,22 @@ export class Store {
     if (removePeople.length || removeRepos.length) await this.#db.save({ removePeople, removeRepos });
   }
 
-  /** Everything that happened in reach, one person at a time. */
-  getSignals(options: { reach: 1 | 2; overlap: number; since: string }): Signal[] {
+  /** Everything your picks and circle did, one person at a time. */
+  getSignals(options: { size: Size; since: string }): Signal[] {
+    const circle = this.getCircle(options.size);
+    const best = circle[0]?.value || 1;
+    const members = [
+      ...this.getPicks().map((person) => ({ person, isPick: true, weight: 1 })),
+      // The best friend counts almost as much as a pick, the last one about a quarter.
+      ...circle.map(({ person, value }) => ({ person, isPick: false, weight: 0.25 + 0.65 * (value / best) })),
+    ];
+
     const signals: Signal[] = [];
-    for (const { key, isPick, overlap } of this.#getCircle()) {
-      if (!isPick && (options.reach === 1 || overlap < options.overlap)) continue;
-      const person = this.#people.get(key)!;
+    for (const { person, isPick, weight } of members) {
       for (const { kind, at, detail, repoId } of person.events) {
         if (at < options.since) continue;
         const repo = this.#repos.get(repoId);
-        if (repo) signals.push({ kind, at, detail, person, isPick, overlap, repo });
+        if (repo) signals.push({ kind, at, detail, person, isPick, weight, repo });
       }
     }
     return signals;

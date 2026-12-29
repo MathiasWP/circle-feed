@@ -28,6 +28,8 @@ export interface FakeUser {
   name?: string;
   follows?: string[];
   stars?: [repo: string, daysAgo: number][];
+  followers?: number;
+  starCount?: number;
 }
 export interface World {
   viewer: string;
@@ -78,7 +80,10 @@ export async function startFakeGitHub(world: World) {
           pageInfo: { hasNextPage: end < all.length, endCursor: String(end) },
         };
       },
-      starredRepositories: ({ first }: { first: number }) => ({
+      followers: () => ({ totalCount: u.followers ?? 100 }),
+      starredRepositories: ({ first = 0 }: { first?: number }) => ({
+        totalCount: u.starCount ?? 50,
+        nodes: (u.stars ?? []).slice(0, first).map(([name]) => repo(world.repos.find((r) => r.name === name)!)),
         edges: [...(u.stars ?? [])]
           .sort((a, b) => a[1] - b[1])
           .slice(0, first)

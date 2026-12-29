@@ -29,12 +29,18 @@
 
   <main id="feed-view" hidden>
     <form id="filters">
-      <div class="reach">
-        <p><span id="reach-text"></span> <b id="reach-count"></b></p>
-        <div id="rail" class="rail">
-          <div class="groups"></div>
-          <input id="reach" type="range" min="0" max="0" value="0" step="1" aria-label="How far out">
-        </div>
+      <div class="circle">
+        <button id="open-circle" type="button" aria-haspopup="dialog">
+          <span id="circle-faces"></span>
+          <span id="circle-count"></span>
+          <svg viewBox="0 0 10 10" aria-hidden="true"><path d="m3.5 2 3 3-3 3"/></svg>
+        </button>
+        <fieldset class="sizes" aria-label="Circle size">
+          <label><input type="radio" name="size" value="picks"><span>Only picks</span></label>
+          <label><input type="radio" name="size" value="small"><span>Small</span></label>
+          <label><input type="radio" name="size" value="medium" checked><span>Medium</span></label>
+          <label><input type="radio" name="size" value="large"><span>Large</span></label>
+        </fieldset>
       </div>
 
       <div class="controls">
@@ -91,6 +97,16 @@
         <button id="close-filters" class="primary" type="button">Done</button>
       </dialog>
     </form>
+
+    <dialog id="circle-sheet" aria-labelledby="circle-title">
+      <div class="sheet-title">
+        <h2 id="circle-title" tabindex="-1" autofocus>Your circle</h2>
+        <button id="close-circle" class="plain" type="button">Done</button>
+      </div>
+      <p class="note">The most valuable people your picks follow. They rank higher when more picks follow them, when they star what you and your picks star, and when they star often but not everything.</p>
+      <ol id="friends"></ol>
+      <button id="unhide" class="plain" type="button" hidden></button>
+    </dialog>
 
     <ol id="feed"></ol>
     <div id="empty" hidden></div>

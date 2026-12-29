@@ -1,6 +1,7 @@
 // Fetches news from the circle and stores it. One sync runs at a time, across tabs too.
 
-import { getActivity, getFollowing, GitHubError, setWaitListener } from './github.ts';
+import type { Size } from './circle.ts';
+import { getActivity, getFollowing, getMyStars, GitHubError, setWaitListener } from './github.ts';
 import type { Store } from './store.ts';
 
 const MINUTE = 60 * 1000;
@@ -52,11 +53,11 @@ export class Sync {
   #store: Store;
   #onChange: () => void;
   #again = false;
-  #overlap: () => number;
+  #size: () => Size;
 
-  /** `overlap` says how far out the feed reaches now, since nobody further is worth checking. */
-  constructor(store: Store, onChange: () => void = () => {}, overlap: () => number = () => 1) {
-    this.#overlap = overlap;
+  /** `size` is the circle in use now, since nobody outside it is worth checking. */
+  constructor(store: Store, onChange: () => void = () => {}, size: () => Size = () => 'large') {
+    this.#size = size;
     this.#store = store;
     this.#onChange = onChange;
     setWaitListener((waiting) => this.#update({ waiting }));
@@ -73,8 +74,8 @@ export class Sync {
     const now = Date.now();
     const isDue =
       this.#store.picksToExpand(now - 24 * HOUR).length ||
-      this.#store.peopleToSync(now - picks, Infinity).length ||
-      this.#store.peopleToSync(now - circle, this.#overlap()).length;
+      this.#store.peopleToSync(now - picks, 'picks').length ||
+      this.#store.peopleToSync(now - circle, this.#size()).length;
     if (isDue && !this.status.running && now > this.#store.pausedUntil) await this.#start(quiet);
   }
 
@@ -108,18 +109,19 @@ export class Sync {
     const patience = this.status.quiet ? PATIENCE.automatic : PATIENCE.asked;
 
     // Your picks first, so there is something to read quickly.
-    const due = new Set(this.#store.peopleToSync(now - patience.picks, Infinity));
+    const due = new Set(this.#store.peopleToSync(now - patience.picks, 'picks'));
     const picks = this.#store.getPicks().map((p) => p.login);
     await this.#checkPicks(picks.filter((login) => due.has(login)));
 
     const toExpand = this.#store.picksToExpand(now - 24 * HOUR);
     this.#begin('Finding people', toExpand.length);
+    if (this.#store.myStarsAt < now - 24 * HOUR) await this.#store.setMyStars(await getMyStars(), now);
     for (const login of toExpand) {
       await this.#store.saveFollowing(login, await getFollowing(login, MAX_FOLLOWING), now);
       this.#advance(1);
     }
 
-    await this.#checkCrowd(this.#store.peopleToSync(now - patience.circle, this.#overlap()));
+    await this.#checkCrowd(this.#store.peopleToSync(now - patience.circle, this.#size()));
   }
 
   /** Picks are few and matter most, so ask about each one separately and all at once. */

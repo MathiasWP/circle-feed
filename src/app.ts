@@ -1,11 +1,11 @@
 // The page: sign-in, the feed, and choosing people.
 
+import { SIZES, type Size } from './circle.ts';
 import { openDatabase } from './db.ts';
 import { buildFeed, peopleBehind, type FeedItem, type FeedPerson } from './feed.ts';
 import { getFollowing, GitHubError, lookUpPerson, setToken, type EventKind, type Person, type Repo } from './github.ts';
-import { Rail } from './rail.ts';
 import { finishSignIn, forgetToken, getToken, saveToken } from './session.ts';
-import { Store } from './store.ts';
+import { Store, type Friend } from './store.ts';
 import { Sync } from './sync.ts';
 
 const HOUR = 60 * 60 * 1000;
@@ -101,12 +101,7 @@ const store = new Store(
     throw error;
   }),
 );
-const sync = new Sync(store, onSyncChange, () => {
-  const { reach, overlap } = currentReach();
-  return reach === 1 ? Infinity : overlap;
-});
-
-let lastFeedUpdate = 0;
+const sync = new Sync(store, onSyncChange, currentSize);
 
 /** Shows progress, and refreshes the feed now and then as results come in. */
 function onSyncChange() {
@@ -116,10 +111,8 @@ function onSyncChange() {
   if (error) setStatus(explain(error), true);
   if (location.hash === '#people' || !getToken()) return;
 
-  // Often at first, then every few seconds so the list stays calm.
-  const pause = items.length < 10 ? 0 : 6000;
-  if (running && Date.now() - lastFeedUpdate < pause) return;
-  lastFeedUpdate = Date.now();
+  // With little to read, show repos as they come in. Otherwise the list changes once, at the end.
+  if (running && items.length >= 10) return;
   if (isReading()) announceNews();
   else showFeed();
 }
@@ -165,16 +158,30 @@ function showStatus() {
   else if (running) setStatus(step);
   else if (sync.status.step && !checked) setStatus('Up to date');
   else setStatus(store.lastSync ? (age(store.lastSync) ? `Updated ${age(store.lastSync)!.short} ago` : 'Up to date') : '');
-  updateReach();
+  showCircle();
+  explainOrder();
+}
+
+/** The line above the list: how it is sorted, or what is going on while it grows. */
+function explainOrder() {
+  const { running, quiet, done, total, progress, waiting } = sync.status;
+  let text = ORDERS[field('sort').value];
+  if (waiting) text = 'GitHub asked for a short break. This carries on by itself in about a minute.';
+  else if (running && !quiet) {
+    text = 'Finding the people your picks follow.';
+    if (progress > 0.25) text = `Reading what ${done.toLocaleString('en')} of ${total.toLocaleString('en')} people starred.`;
+    if (items.length >= 10) text += ' New repos show up when this is done.';
+  }
+  $('order').textContent = text;
 }
 
 /** Background updates stay out of the way, unless there is nothing to read yet. */
-function catchUp() {
-  if (getToken() && store.getPicks().length) void sync.catchUp(items.length > 0);
+function catchUp(quiet = items.length > 0) {
+  if (getToken() && store.getPicks().length) void sync.catchUp(quiet);
 }
 
 $('sync').onclick = () => void sync.start();
-setInterval(catchUp, HOUR);
+setInterval(() => catchUp(), HOUR);
 
 // Phones cut the connection when the screen locks or you switch app. If that stopped an update,
 // carry on when you're back. Otherwise coming back changes nothing.
@@ -191,9 +198,9 @@ window.addEventListener('online', resume);
 const filters = $<HTMLFormElement>('filters');
 const field = (name: string) => filters.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement;
 const isChecked = (name: string) => (field(name) as HTMLInputElement).checked;
-const fieldNames = ['sort', 'days', 'search', 'language', 'maxStars', 'createdWithin', 'star', 'created', 'release', 'alreadyStarred', 'pictures'];
+const fieldNames = ['size', 'sort', 'days', 'search', 'language', 'maxStars', 'createdWithin', 'star', 'created', 'release', 'alreadyStarred', 'pictures'];
 
-const saved: Record<string, string | boolean> & { reach?: string } = (() => {
+const saved: Record<string, string | boolean> = (() => {
   try {
     return JSON.parse(localStorage.getItem('filters') ?? '{}');
   } catch {
@@ -216,68 +223,84 @@ function saveFilters() {
   localStorage.setItem('filters', JSON.stringify(saved));
 }
 
-interface ReachStep {
-  reach: 1 | 2;
-  overlap: number;
-  people: number;
-  text: string;
+// ---------- Your circle ----------
+
+function currentSize(): Size {
+  const { value } = field('size');
+  return value in SIZES ? (value as Size) : 'medium';
 }
 
-/** Every distance the circle offers, nearest first. */
-function allReachSteps(): ReachStep[] {
-  const { picks, byOverlap } = store.circleSizes();
-  const further = byOverlap.map(
-    (n, i): ReachStep => ({
-      reach: 2,
-      overlap: i + 1,
-      people: picks + n,
-      text: i ? `Followed by ${i + 1} or more picks` : 'Followed by any pick',
+/** Who the feed is made of right now, and how many. */
+function showCircle() {
+  const picks = store.getPicks();
+  const circle = store.getCircle(currentSize());
+  const people = [...picks, ...circle.map((f) => f.person)];
+  const shown = people.slice(0, 9);
+  const key = shown.map((p) => p.login).join();
+  if ($('circle-faces').dataset.key !== key) {
+    $('circle-faces').dataset.key = key;
+    $('circle-faces').replaceChildren(faces(shown));
+  }
+  $('circle-count').textContent = plural(people.length, 'person', 'people');
+}
+
+/** "Followed by alice and 2 more picks" */
+function reasonFor({ followedBy }: Friend) {
+  const [first, ...rest] = followedBy;
+  const who = rest.length === 1 ? `${first.login} and ${rest[0].login}` : rest.length ? `${first.login} and ${rest.length} more picks` : first.login;
+  return `Followed by ${who}`;
+}
+
+function showFriends() {
+  const circle = store.getCircle(currentSize());
+  $('friends').replaceChildren(
+    ...circle.map((friend) => {
+      const { person } = friend;
+      const row = el(
+        'li',
+        {},
+        el('img', { src: person.avatarUrl, alt: '', loading: 'lazy' }),
+        el('div', {}, personLink(person), el('p', {}, reasonFor(friend)), friend.shared ? el('p', {}, `${plural(friend.shared, 'star')} in common`) : null),
+        el('button', { type: 'button', ariaLabel: `Add ${person.login} to your picks`, onclick: () => void promote(friend) }, 'Pick'),
+        el('button', { type: 'button', className: 'plain', ariaLabel: `Hide ${person.login}`, title: 'Hide', onclick: () => void hide(person.login) }, icon(CROSS)),
+      );
+      return row;
     }),
   );
-  return [{ reach: 1, overlap: 0, people: picks, text: 'Your picks only' }, ...further.reverse()];
+  if (!circle.length) $('friends').replaceChildren(el('li', { className: 'none' }, 'Only your picks are in the feed. Choose a bigger circle to see who joins.'));
+  $('unhide').hidden = !store.hiddenCount;
+  $('unhide').textContent = `Bring back ${store.hiddenCount} hidden`;
 }
 
-/** The same, without steps that would not add anyone. */
-function reachSteps() {
-  return allReachSteps().filter((step, i, all) => !i || step.people > all[i - 1].people);
+/** Redraws after someone joined, left or came back. */
+function circleChanged() {
+  showFriends();
+  showStatus();
+  showFeed();
 }
 
-const reachId = (step: ReachStep) => `${step.reach}:${step.overlap}`;
-
-function currentReach(): ReachStep {
-  const steps = reachSteps();
-  const wanted = allReachSteps().find((step) => reachId(step) === (saved.reach ?? '2:2'));
-  return steps.find((step) => step.people === wanted?.people) ?? steps.at(-1)!;
+async function promote({ person }: Friend) {
+  await store.setPicks([...store.getPicks(), person]);
+  circleChanged();
+  void sync.start();
 }
 
-const rail = new Rail($('rail'), (index) => {
-  onTop.clear();
-  saved.reach = reachId(reachSteps()[index]);
-  describeReach();
-  clearTimeout(typing);
-  typing = setTimeout(() => {
-    saveFilters();
-    showFeed();
-    catchUp(); // reaching further may bring in people not checked yet
-  }, 80); // let the line move first
-});
-
-function describeReach() {
-  const { people, text } = currentReach();
-  $('reach-count').textContent = plural(people, 'person', 'people');
-  $('reach-text').textContent = text;
+async function hide(login: string | null) {
+  await store.hide(login);
+  circleChanged();
+  catchUp();
 }
 
-function updateReach() {
-  const steps = reachSteps();
-  const current = currentReach();
-  describeReach();
-  rail.update(
-    store.peopleByDistance(steps.map((step) => step.overlap), 5),
-    steps.findIndex((step) => reachId(step) === reachId(current)),
-    `${current.text}, ${plural(current.people, 'person', 'people')}`,
-  );
-}
+const circleSheet = $<HTMLDialogElement>('circle-sheet');
+$('open-circle').onclick = () => {
+  showFriends();
+  circleSheet.showModal();
+};
+$('close-circle').onclick = () => circleSheet.close();
+$('unhide').onclick = () => void hide(null);
+circleSheet.onclick = (event) => {
+  if (event.target === circleSheet) circleSheet.close(); // tapped outside
+};
 
 function setLanguages(languages: string[], selected: string) {
   const select = field('language');
@@ -304,6 +327,14 @@ filters.addEventListener('input', (event) => {
   onTop.clear();
   saveFilters();
   clearTimeout(typing);
+  if ((event.target as HTMLInputElement).name === 'size') {
+    showCircle();
+    typing = setTimeout(() => {
+      showFeed();
+      catchUp(false); // a bigger circle may bring in people not read yet
+    });
+    return;
+  }
   typing = setTimeout(showFeed, (event.target as HTMLInputElement).type === 'search' ? 200 : 0);
 });
 filters.addEventListener('submit', (event) => {
@@ -393,7 +424,7 @@ function facts(repo: Repo) {
   if (website) {
     const name = website.hostname.replace(/^www\./, '');
     parts.push(el('a', { href: website.href, target: '_blank', rel: 'noopener nofollow' }, name));
-  } else if (repo.topics.length) parts.push(el('span', { className: 'topics' }, repo.topics.slice(0, 3).join(', ')));
+  }
   return el('div', { className: 'facts' }, ...parts);
 }
 
@@ -401,8 +432,8 @@ const rows = new Map<string, { version: string; row: HTMLElement }>();
 
 /** The row for a repo, reused while nothing about it has changed. */
 function rowFor(item: FeedItem) {
-  const { stars, logoUrl, pictureUrl, websiteUrl } = item.repo;
-  const version = [item.latest, item.signals.length, stars, logoUrl, pictureUrl, websiteUrl].join();
+  const { stars, pictureUrl, websiteUrl } = item.repo;
+  const version = [item.latest, item.signals.length, stars, pictureUrl, websiteUrl].join();
   const known = rows.get(item.repo.id);
   if (known?.version === version) {
     known.row.classList.remove('fresh'); // only fade in the first time
@@ -437,8 +468,7 @@ function repoRow(item: FeedItem) {
   const [owner, name] = repo.name.split('/');
   const description = withoutEmojiCodes(repo.description ?? '');
 
-  const link = el('a', { className: 'repo', href: github(repo.name), target: '_blank', rel: 'noopener' }, name);
-  link.ariaLabel = `${name} by ${owner}`;
+  const link = el('a', { className: 'repo', href: github(repo.name), target: '_blank', rel: 'noopener' }, `${owner}/`, el('b', {}, name));
   const time = el('time', { dateTime: item.latest, title: new Date(item.latest).toLocaleString() });
   showTime(time);
 
@@ -448,13 +478,13 @@ function repoRow(item: FeedItem) {
     el(
       'div',
       { className: 'head' },
-      picture('logo', repo.logoUrl ?? `https://avatars.githubusercontent.com/${owner}?s=88`),
-      el('div', {}, link, el('p', {}, owner)),
+      link,
       el('span', { className: 'stars', title: plural(repo.stars, 'star') }, icon(STAR), compact.format(repo.stars).toLowerCase()),
     ),
     description ? el('p', { className: 'description' }, description) : null,
     repo.pictureUrl ? picture('picture', repo.pictureUrl) : null,
     facts(repo),
+    repo.topics.length ? el('div', { className: 'tags' }, ...repo.topics.map((topic) => el('span', {}, topic))) : null,
     el('div', { className: 'who' }, faces(people.slice(0, 3)), why(people), time),
   );
 }
@@ -495,9 +525,8 @@ const ORDERS: Record<string, string> = {
 };
 
 function findFeed() {
-  const { reach, overlap } = currentReach();
   const days = Number(field('days').value);
-  const signals = store.getSignals({ reach, overlap, since: new Date(Date.now() - days * 24 * HOUR).toISOString() });
+  const signals = store.getSignals({ size: currentSize(), since: new Date(Date.now() - days * 24 * HOUR).toISOString() });
   return buildFeed(signals, {
     sort: field('sort').value === 'new' ? 'new' : 'best',
     kinds: KINDS.filter(isChecked),
@@ -515,7 +544,6 @@ function showFeed() {
   items = [...feed.items.filter(isOnTop), ...feed.items.filter((item) => !isOnTop(item))];
   shown = Math.min(PAGE_SIZE, items.length);
   $('news').hidden = true;
-  $('order').textContent = ORDERS[field('sort').value];
   $('feed').classList.toggle('no-pictures', !isChecked('pictures'));
 
   const wanted = rowsFor(0, shown);
@@ -523,6 +551,7 @@ function showFeed() {
   const isSame = wanted.length === list.children.length && wanted.every((row, i) => row.isSameNode(list.children[i]) || (row.className === 'heading' && row.isEqualNode(list.children[i])));
   if (!isSame) list.replaceChildren(...wanted);
   offerMore();
+  explainOrder();
   setLanguages(feed.languages, field('language').value);
 
   const active = activeFilters();
@@ -559,7 +588,7 @@ function showEmpty(isFiltered: boolean) {
     if (!$('feed').children.length) $('feed').replaceChildren(...placeholders(5));
     return;
   }
-  let message: (string | Node)[] = ['Nothing in this period. Try a longer one, or reach further out.'];
+  let message: (string | Node)[] = ['Nothing in this period. Try a longer one, or a bigger circle.'];
   if (!store.getPicks().length) message = [el('a', { className: 'button primary', href: '#people' }, 'Choose people to start')];
   else if (isFiltered) {
     message = [el('p', {}, 'No repos match these filters.'), el('button', { type: 'button', onclick: clearFilters }, 'Clear filters')];
@@ -731,7 +760,7 @@ function step(by: number) {
 document.addEventListener('keydown', (event) => {
   const isTyping = (event.target as HTMLElement).matches('input:not([type=radio], [type=checkbox], [type=range]), select');
   if (isTyping || event.metaKey || event.ctrlKey || event.altKey) return;
-  if ($('feed-view').hidden || sheet.open) return;
+  if ($('feed-view').hidden || sheet.open || circleSheet.open) return;
   if (event.key === 'j') step(1);
   else if (event.key === 'k') step(-1);
   else if (event.key === 'r') $('sync').click();
