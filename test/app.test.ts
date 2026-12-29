@@ -35,7 +35,7 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = (url, init) => realFetch(String(url).startsWith('https://api.github.com/') ? fake.url : url, init);
 
 after(() => fake.close());
-beforeEach(() => Object.assign(fake.control, { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200 }));
+beforeEach(() => Object.assign(fake.control, { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200, tooSlowFor: [], unanswerable: [] }));
 
 const person = (login: string) => ({ login, name: null, avatarUrl: 'https://a/x' });
 
@@ -175,4 +175,18 @@ test('each person is listed once per repo, closest first', async () => {
   const people = (name: string) => peopleBehind(items.find((i) => i.repo.name === name)!);
   assert.deepEqual(people('alice/own').map((p) => [p.login, p.kind]), [['alice', 'created']]);
   assert.deepEqual(people('x/huge').map((p) => p.login), ['alice', 'bob']);
+});
+
+test('someone GitHub is slow for still shows up, with less detail', async () => {
+  fake.control.tooSlowFor = ['alice'];
+  const { store, sync } = await synced('alice', 'bob');
+  assert.equal(sync.status.error, null);
+  assert.ok(names(store, 1).includes('x/small'));
+});
+
+test('someone GitHub cannot answer for does not stop the rest', async () => {
+  fake.control.unanswerable = ['alice'];
+  const { store, sync } = await synced('alice', 'bob');
+  assert.equal(sync.status.error, null);
+  assert.deepEqual(names(store, 1), ['x/huge']);
 });

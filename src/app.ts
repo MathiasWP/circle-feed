@@ -71,7 +71,8 @@ function onSyncChange() {
   if (error) setStatus(explain(error), true);
   if (location.hash === '#people' || !getToken()) return;
 
-  if (running && step === lastStep && Date.now() - lastFeedUpdate < 8000) return;
+  const isEmpty = !items.length;
+  if (running && step === lastStep && !isEmpty && Date.now() - lastFeedUpdate < 8000) return;
   lastStep = step;
   lastFeedUpdate = Date.now();
   if (isReading()) hasNews = true;
@@ -86,11 +87,12 @@ window.addEventListener('scroll', () => {
 }, { passive: true });
 
 function showStatus() {
-  const { running, step, done, total } = sync.status;
+  const { running, step, done, total, waiting } = sync.status;
   const picks = store.getPicks();
   $<HTMLButtonElement>('sync').disabled = running || !picks.length;
   $('people-link').textContent = picks.length ? `People (${picks.length})` : 'People';
-  if (running) setStatus(total ? `${step}: ${done} of ${total}` : `${step}…`);
+  if (waiting) setStatus('GitHub asked for a short break. Carrying on in about a minute.');
+  else if (running) setStatus(total ? `${step}: ${done} of ${total}` : `${step}…`);
   else setStatus(store.lastSync ? `Updated ${ago(store.lastSync)}` : '');
   updateReach();
 }
@@ -186,7 +188,7 @@ function updateReach() {
   const slider = $<HTMLInputElement>('reach');
   slider.max = String(last);
   slider.value = String(index);
-  slider.disabled = !last;
+  slider.parentElement!.hidden = !last; // nothing to choose until we know who they follow
   slider.setAttribute('aria-valuetext', `${current.text}, ${people}`);
   slider.parentElement!.style.setProperty('--fill', String(last ? index / last : 0));
   $('ticks').replaceChildren(...steps.map((_, i) => el('i', { className: i <= index ? 'on' : '' })));

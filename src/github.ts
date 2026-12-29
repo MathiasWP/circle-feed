@@ -54,12 +54,18 @@ interface GraphQLResponse {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let token = '';
+let onWait: (isWaiting: boolean) => void = () => {};
+
+/** Calls back when GitHub asks for a pause, and again when it is over. */
+export function setWaitListener(listener: typeof onWait) {
+  onWait = listener;
+}
 
 export function setToken(value: string) {
   token = value.trim();
 }
 
-async function request(query: string, variables: Record<string, unknown>, attempt = 1): Promise<any> {
+async function request(query: string, variables: Record<string, unknown>, tries = 2, attempt = 1): Promise<any> {
   let response: Response;
   try {
     response = await fetch(ENDPOINT, {
@@ -69,12 +75,12 @@ async function request(query: string, variables: Record<string, unknown>, attemp
         'content-type': 'application/json',
       },
       body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(15_000), // GitHub itself gives up after about 10 seconds
     });
   } catch {
-    if (attempt < 2) {
+    if (attempt < tries) {
       await sleep(1000);
-      return request(query, variables, attempt + 1);
+      return request(query, variables, tries, attempt + 1);
     }
     throw new GitHubError('network', 'Could not reach GitHub. Check your connection and try again.');
   }
@@ -86,8 +92,10 @@ async function request(query: string, variables: Record<string, unknown>, attemp
   if (response.status === 403 || response.status === 429) {
     const wait = Number(response.headers.get('retry-after') ?? 60);
     if (wait <= 120 && attempt < 3) {
+      onWait(true);
       await sleep(wait * 1000);
-      return request(query, variables, attempt + 1);
+      onWait(false);
+      return request(query, variables, tries, attempt + 1);
     }
     throw new GitHubError('rate', 'GitHub is limiting requests right now. Try again in a while.');
   }
@@ -170,11 +178,27 @@ export async function getFollowing(
   return { total, people: people.slice(0, max) };
 }
 
-const REPO_FRAGMENT = `fragment repo on Repository {
-  id nameWithOwner description stargazerCount createdAt isPrivate viewerHasStarred
-  primaryLanguage { name color }
-  repositoryTopics(first: 8) { nodes { topic { name } } }
-}`;
+const REPO_FIELDS = `id nameWithOwner description stargazerCount createdAt isPrivate viewerHasStarred
+  primaryLanguage { name color }`;
+
+const FULL_QUERY = {
+  repo: `fragment repo on Repository { ${REPO_FIELDS} repositoryTopics(first: 8) { nodes { topic { name } } } }`,
+  user: `starredRepositories(first: 30, orderBy: { field: STARRED_AT, direction: DESC }) {
+      edges { starredAt node { ...repo } }
+    }
+    created: repositories(first: 5, ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false,
+      orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...repo } }
+    active: repositories(first: 5, ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false,
+      orderBy: { field: PUSHED_AT, direction: DESC }) { nodes { ...repo latestRelease { tagName publishedAt } } }`,
+};
+
+/** For people GitHub is too slow to answer everything about. */
+const LIGHT_QUERY = {
+  repo: `fragment repo on Repository { ${REPO_FIELDS} }`,
+  user: `starredRepositories(first: 10, orderBy: { field: STARRED_AT, direction: DESC }) {
+      edges { starredAt node { ...repo } }
+    }`,
+};
 
 function toRepo(node: any): Repo | null {
   // A token with wide access could see private repos. They never enter the feed.
@@ -220,43 +244,52 @@ function toActivity(login: string, user: any): Activity {
   return { login, events, oldestStarSeen };
 }
 
+interface ActivityResult {
+  activity: Activity[];
+  checkBudget: () => void;
+}
+
+async function askForActivity(logins: string[], query: typeof FULL_QUERY): Promise<ActivityResult> {
+  const params = logins.map((_, i) => `$l${i}: String!`).join(', ');
+  const users = logins.map((_, i) => `u${i}: user(login: $l${i}) { ${query.user} }`).join('\n');
+  const data = await request(
+    `query (${params}) { ${users} rateLimit { remaining resetAt } } ${query.repo}`,
+    Object.fromEntries(logins.map((login, i) => [`l${i}`, login])),
+    1, // retrying the same heavy request rarely helps, asking for less does
+  );
+  const activity = logins.flatMap((login, i) => (data[`u${i}`] ? [toActivity(login, data[`u${i}`])] : []));
+  return { activity, checkBudget: () => checkBudget(data.rateLimit) };
+}
+
+/** A browser can show a GitHub timeout as a lost connection, so both count. */
+const isTooSlow = (error: unknown) =>
+  error instanceof GitHubError && (error.kind === 'too-big' || error.kind === 'network');
+
 /**
  * Recent stars, new repos and releases for a group of people in one request.
- * If GitHub finds the group too heavy, it is split in half and tried again. A browser can
- * show that as a lost connection, so those are split too.
- * People GitHub no longer knows are left out of the result.
+ * If that is too much for GitHub, it asks for half the people at a time, then for less about
+ * each person. People GitHub no longer knows, or can't answer for, are left out.
  */
-export async function getActivity(logins: string[]): Promise<{ activity: Activity[]; checkBudget: () => void }> {
-  const params = logins.map((_, i) => `$l${i}: String!`).join(', ');
-  const users = logins
-    .map(
-      (_, i) => `u${i}: user(login: $l${i}) {
-        starredRepositories(first: 30, orderBy: { field: STARRED_AT, direction: DESC }) {
-          edges { starredAt node { ...repo } }
-        }
-        created: repositories(first: 5, ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false,
-          orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...repo } }
-        active: repositories(first: 5, ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false,
-          orderBy: { field: PUSHED_AT, direction: DESC }) { nodes { ...repo latestRelease { tagName publishedAt } } }
-      }`,
-    )
-    .join('\n');
-
+export async function getActivity(logins: string[]): Promise<ActivityResult> {
   try {
-    const data = await request(
-      `query (${params}) { ${users} rateLimit { remaining resetAt } } ${REPO_FRAGMENT}`,
-      Object.fromEntries(logins.map((login, i) => [`l${i}`, login])),
-    );
-    const activity = logins.flatMap((login, i) => (data[`u${i}`] ? [toActivity(login, data[`u${i}`])] : []));
-    return { activity, checkBudget: () => checkBudget(data.rateLimit) };
+    return await askForActivity(logins, FULL_QUERY);
   } catch (error) {
-    const canSplit = error instanceof GitHubError && (error.kind === 'too-big' || error.kind === 'network');
-    if (!canSplit || (error.kind === 'network' && logins.length === 1)) throw error;
-    // One person GitHub can't answer for shouldn't stop everyone else.
-    if (logins.length === 1) return { activity: [], checkBudget: () => {} };
+    if (!isTooSlow(error)) throw error;
+  }
+
+  if (logins.length > 1) {
     const middle = Math.ceil(logins.length / 2);
     const first = await getActivity(logins.slice(0, middle));
     const second = await getActivity(logins.slice(middle));
     return { activity: [...first.activity, ...second.activity], checkBudget: second.checkBudget };
   }
+
+  try {
+    return await askForActivity(logins, LIGHT_QUERY);
+  } catch (error) {
+    if (!isTooSlow(error)) throw error;
+  }
+  // Is it this person, or the connection? This tiny request fails if it is the connection.
+  await request('{ viewer { login } }', {});
+  return { activity: [], checkBudget: () => {} };
 }
