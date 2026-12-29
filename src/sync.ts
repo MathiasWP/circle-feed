@@ -3,7 +3,8 @@
 import { getActivity, getFollowing, GitHubError, setWaitListener } from './github.ts';
 import type { Store } from './store.ts';
 
-const HOUR = 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
 const MAX_BATCH = 10;
 const MAX_FOLLOWING = 1000; // read per pick
 
@@ -12,9 +13,22 @@ export interface SyncStatus {
   step: string;
   done: number;
   total: number;
+  progress: number; // of the whole sync, from 0 to 1
+  checked: number; // people asked about so far
   waiting: boolean; // GitHub asked for a pause
   error: Error | null;
 }
+
+const IDLE: SyncStatus = {
+  running: false, step: '', done: 0, total: 0, progress: 0, checked: 0, waiting: false, error: null,
+};
+
+/** Where each step starts and ends on the progress bar. Most of the time goes to the last one. */
+const STEPS = {
+  'Checking your picks': [0, 0.15],
+  'Finding people': [0.15, 0.25],
+  'Checking people they follow': [0.25, 1],
+} as const;
 
 /** Runs the work unless another tab is already doing it. */
 async function onlyOneTab(work: () => Promise<void>) {
@@ -27,7 +41,7 @@ async function onlyOneTab(work: () => Promise<void>) {
 }
 
 export class Sync {
-  status: SyncStatus = { running: false, step: '', done: 0, total: 0, waiting: false, error: null };
+  status: SyncStatus = IDLE;
   #store: Store;
   #onChange: () => void;
   #again = false;
@@ -44,7 +58,7 @@ export class Sync {
       this.#again = true;
       return;
     }
-    this.#update({ running: true, step: 'Starting', done: 0, total: 0, waiting: false, error: null });
+    this.#update({ ...IDLE, running: true, step: 'Checking your picks' });
     let error: Error | null = null;
     try {
       await onlyOneTab(async () => {
@@ -66,15 +80,15 @@ export class Sync {
     const now = Date.now();
 
     // Your picks first, so there is something to read quickly.
-    const due = new Set(this.#store.peopleToSync(now - HOUR));
+    const due = new Set(this.#store.peopleToSync(now - 5 * MINUTE));
     const picks = this.#store.getPicks().map((p) => p.login);
     await this.#checkPicks(picks.filter((login) => due.has(login)));
 
     const toExpand = this.#store.picksToExpand(now - 24 * HOUR);
-    this.#update({ step: 'Finding who they follow', done: 0, total: toExpand.length });
+    this.#begin('Finding people', toExpand.length);
     for (const login of toExpand) {
       await this.#store.saveFollowing(login, await getFollowing(login, MAX_FOLLOWING), now);
-      this.#update({ done: this.status.done + 1 });
+      this.#advance(1);
     }
 
     await this.#checkCrowd(this.#store.peopleToSync(now - HOUR));
@@ -82,7 +96,7 @@ export class Sync {
 
   /** Picks are few and matter most, so ask about each one separately and all at once. */
   async #checkPicks(logins: string[]) {
-    this.#update({ step: 'Checking your picks', done: 0, total: logins.length });
+    this.#begin('Checking your picks', logins.length);
     const waiting = [...logins];
     const work = async () => {
       for (let login = waiting.shift(); login && !this.#again; login = waiting.shift()) await this.#check([login]);
@@ -97,7 +111,7 @@ export class Sync {
    * Groups grow while GitHub answers quickly and shrink when it doesn't.
    */
   async #checkCrowd(logins: string[]) {
-    this.#update({ step: 'Checking people they follow', done: 0, total: logins.length });
+    this.#begin('Checking people they follow', logins.length);
     let size = 4;
     for (let i = 0; i < logins.length && !this.#again; ) {
       const batch = logins.slice(i, i + size);
@@ -113,8 +127,19 @@ export class Sync {
   async #check(logins: string[]) {
     const { activity, checkBudget } = await getActivity(logins);
     await this.#store.saveActivity(logins, activity, Date.now());
-    this.#update({ done: this.status.done + logins.length });
+    this.#advance(logins.length);
+    this.status.checked += logins.length;
     checkBudget();
+  }
+
+  #begin(step: keyof typeof STEPS, total: number) {
+    this.#update({ step, done: 0, total, progress: STEPS[step][0] });
+  }
+
+  #advance(by: number) {
+    const [from, to] = STEPS[this.status.step as keyof typeof STEPS];
+    const done = this.status.done + by;
+    this.#update({ done, progress: from + (to - from) * (done / this.status.total) });
   }
 
   #update(change: Partial<SyncStatus>) {

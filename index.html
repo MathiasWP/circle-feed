@@ -2,139 +2,145 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>Circle Feed</title>
   <meta name="description" content="Find GitHub repos through the people whose taste you trust, and the people they follow.">
-  <link rel="icon" href="data:,">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111111" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/src/style.css">
   <script type="module" src="/src/app.ts"></script>
 </head>
 <body>
   <header>
     <h1><a href="#">Circle Feed</a></h1>
-    <a class="button" id="people-link" href="#people">People</a>
-    <button id="sync" type="button">Update</button>
-    <button id="sign-out" type="button" hidden>Sign out</button>
+    <span id="status" role="status"></span>
+    <button id="theme" class="icon" type="button" aria-label="Switch between light and dark" title="Light or dark (d)">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="M10 4a6 6 0 0 1 0 12z"/></svg>
+    </button>
+    <button id="sync" class="icon" type="button" aria-label="Update" title="Update (r)" hidden>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.76-4.24L16 7.5M16 3.75V7.5h-3.75"/></svg>
+    </button>
+    <a id="people-link" href="#people" hidden></a>
+    <button id="sign-out" class="plain" type="button" hidden>Sign out</button>
+    <div id="progress" aria-hidden="true"></div>
   </header>
-  <p id="status" class="small" role="status"></p>
+  <p id="notice" role="alert" hidden></p>
+  <button id="news" type="button" hidden></button>
 
   <main id="feed-view" hidden>
     <form id="filters">
-      <div class="distance">
-        <div>
-          <label for="reach">How far out</label>
-          <output id="reach-count" for="reach"></output>
+      <div class="reach">
+        <p><span id="reach-text"></span> <b id="reach-count"></b></p>
+        <div id="rail" class="rail">
+          <div class="groups"></div>
+          <input id="reach" type="range" min="0" max="0" value="0" step="1" aria-label="How far out">
         </div>
-        <div class="slider">
-          <div class="ticks" id="ticks" aria-hidden="true"></div>
-          <input id="reach" type="range" min="0" max="1" value="0" aria-describedby="reach-text">
-        </div>
-        <p id="reach-text" class="small"></p>
       </div>
 
-      <div class="grid two">
-        <label class="field"><span class="small">Sort by</span>
-          <select name="sort">
-            <option value="best">Best match</option>
-            <option value="new">Newest</option>
-          </select>
-        </label>
-        <label class="field"><span class="small">Period</span>
-          <select name="days">
-            <option value="7">Last week</option>
-            <option value="30" selected>Last month</option>
-            <option value="90">Last 3 months</option>
-            <option value="365">Last year</option>
-          </select>
-        </label>
+      <div class="controls">
+        <fieldset class="tabs" aria-label="Sort by">
+          <label><input type="radio" name="sort" value="best" checked>Best</label>
+          <label><input type="radio" name="sort" value="new">Newest</label>
+        </fieldset>
+        <select name="days" aria-label="Period">
+          <option value="7">Last week</option>
+          <option value="30" selected>Last month</option>
+          <option value="90">Last 3 months</option>
+          <option value="365">Last year</option>
+        </select>
+        <button id="open-filters" class="icon" type="button" aria-label="Filters" title="Filters (/)">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 6.5h13M6 10h8M8.5 13.5h3"/></svg>
+          <b id="filter-count" hidden></b>
+        </button>
       </div>
 
-      <details>
-        <summary>Filters <span id="filter-count" class="small"></span></summary>
-        <div class="panel">
-          <div class="grid">
-            <label class="field"><span class="small">Contains</span>
-              <input name="search" type="search" placeholder="Word or topic">
-            </label>
-            <label class="field"><span class="small">Language</span>
-              <select name="language"><option value="">Any</option></select>
-            </label>
-            <label class="field"><span class="small">Star count</span>
-              <select name="maxStars">
-                <option value="0">Any</option>
-                <option value="500">Under 500</option>
-                <option value="5000">Under 5,000</option>
-                <option value="25000">Under 25,000</option>
-              </select>
-            </label>
-            <label class="field"><span class="small">Repo age</span>
-              <select name="createdWithin">
-                <option value="0">Any</option>
-                <option value="90">Under 3 months</option>
-                <option value="365">Under a year</option>
-                <option value="1095">Under 3 years</option>
-              </select>
-            </label>
-          </div>
-          <fieldset>
-            <legend class="small">Show</legend>
-            <div class="grid">
-              <label class="check"><input type="checkbox" name="star" checked> New stars</label>
-              <label class="check"><input type="checkbox" name="created" checked> New repos</label>
-              <label class="check"><input type="checkbox" name="release"> Releases</label>
-              <label class="check"><input type="checkbox" name="alreadyStarred"> Already starred</label>
-            </div>
-          </fieldset>
+      <dialog id="sheet" aria-labelledby="sheet-title">
+        <div class="sheet-title">
+          <h2 id="sheet-title" tabindex="-1" autofocus>Filters</h2>
+          <button id="clear-filters" class="plain" type="button" hidden>Clear</button>
         </div>
-      </details>
+        <input name="search" type="search" placeholder="Word or topic" aria-label="Word or topic" enterkeyhint="done">
+        <div class="settings">
+          <label>Language <select name="language"><option value="">Any</option></select></label>
+          <label>Stars
+            <select name="maxStars">
+              <option value="0">Any</option>
+              <option value="500">Under 500</option>
+              <option value="5000">Under 5,000</option>
+              <option value="25000">Under 25,000</option>
+            </select>
+          </label>
+          <label>Repo age
+            <select name="createdWithin">
+              <option value="0">Any</option>
+              <option value="90">Under 3 months</option>
+              <option value="365">Under a year</option>
+              <option value="1095">Under 3 years</option>
+            </select>
+          </label>
+        </div>
+        <div class="settings">
+          <label>Repos they star <input type="checkbox" role="switch" name="star" checked></label>
+          <label>Repos they create <input type="checkbox" role="switch" name="created" checked></label>
+          <label>New releases <input type="checkbox" role="switch" name="release"></label>
+          <label>Repos I've already starred <input type="checkbox" role="switch" name="alreadyStarred"></label>
+        </div>
+        <button id="close-filters" class="primary" type="button">Done</button>
+      </dialog>
     </form>
+
     <ol id="feed"></ol>
     <div id="empty" hidden></div>
     <button id="more" type="button" hidden>Show more</button>
   </main>
 
   <main id="people-view" hidden>
-    <div class="intro">
+    <div class="lead">
       <h2>Whose taste do you trust?</h2>
-      <p>Pick around 5–10 people. The feed shows what they star and make, and can reach out to the people they follow.</p>
+      <p>Pick around 5–10 people. You'll see what they star and make.</p>
     </div>
-    <ul id="chosen" aria-label="Chosen people"></ul>
-    <div class="picker">
-      <form id="find" class="with-button">
-        <input id="find-input" type="search" autocomplete="off" autocapitalize="off" spellcheck="false"
-          placeholder="Search, or type any username" aria-label="Search people you follow, or type any username">
-        <button id="add" hidden>Add</button>
-      </form>
-      <p id="find-message" class="small" role="status"></p>
-      <ul id="candidates"></ul>
-    </div>
+    <ul id="chosen" aria-label="Your picks"></ul>
+    <form id="find">
+      <input id="find-input" type="search" autocomplete="off" autocapitalize="off" spellcheck="false"
+        placeholder="Search, or type any username" aria-label="Search people you follow, or type any username">
+      <button id="add" class="primary" hidden>Add</button>
+    </form>
+    <p id="find-message" role="status"></p>
+    <ul id="candidates"></ul>
     <div class="save-bar">
-      <button id="save" type="button" class="primary">Save picks</button>
       <a class="button" href="#">Cancel</a>
+      <button id="save" type="button" class="primary">Save</button>
     </div>
   </main>
 
   <main id="sign-in-view" hidden>
-    <div class="intro">
+    <svg class="mark" viewBox="0 0 96 96" aria-hidden="true"><circle cx="48" cy="48" r="47"/><circle cx="48" cy="48" r="33"/><circle cx="48" cy="48" r="19"/><circle cx="48" cy="48" r="4"/></svg>
+    <div class="lead">
       <h2>Find repos through people whose taste you trust</h2>
-      <p>Pick a few people on GitHub. Circle Feed shows what they star and make, and can reach out to the people they follow.</p>
+      <p>Pick a few people on GitHub. See what they star and make, then reach out to the people they follow.</p>
     </div>
-    <div class="intro">
-      <a class="button primary" href="/auth/login">Sign in with GitHub</a>
-      <p class="small">Circle Feed can only read public information. Your picks and feed are kept in this browser.</p>
+    <div class="join">
+      <a class="button primary" href="/auth/login">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.77-.2-3.64-.89-3.64-3.95 0-.88.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.19c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>
+        Sign in with GitHub
+      </a>
+      <p>Circle Feed can only read public information. Your picks and feed are kept in this browser.</p>
+      <details>
+        <summary>Use a token instead</summary>
+        <form id="token-form">
+          <p><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a>
+            for public repositories, with no extra permissions. It stays in this browser.</p>
+          <div>
+            <input id="token" type="password" autocomplete="off" placeholder="Token" aria-label="GitHub token" required>
+            <button>Continue</button>
+          </div>
+        </form>
+      </details>
     </div>
-    <details>
-      <summary>Use a token instead</summary>
-      <form id="token-form" class="panel">
-        <p class="small"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a>
-          for public repositories, with no extra permissions. It stays in this browser.</p>
-        <div class="with-button">
-          <input id="token" type="password" autocomplete="off" placeholder="Token" aria-label="GitHub token" required>
-          <button>Continue</button>
-        </div>
-      </form>
-    </details>
   </main>
 </body>
 </html>
