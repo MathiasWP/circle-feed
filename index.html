@@ -5,15 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Circle Feed</title>
+  <meta name="description" content="Find GitHub repos through the people whose taste you trust, and the people they follow.">
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/style.css">
-  <script type="module" src="/app.js"></script>
+  <link rel="stylesheet" href="/src/style.css">
+  <script type="module" src="/src/app.ts"></script>
 </head>
 <body>
   <header>
     <h1><a href="#">Circle Feed</a></h1>
     <a class="button" id="people-link" href="#people">People</a>
     <button id="sync" type="button">Update</button>
+    <button id="sign-out" type="button" hidden>Sign out</button>
   </header>
   <p id="status" class="small" role="status"></p>
 
@@ -99,7 +101,7 @@
     </div>
     <ul id="chosen" aria-label="Chosen people"></ul>
     <div class="picker">
-      <form id="find">
+      <form id="find" class="with-button">
         <input id="find-input" type="search" autocomplete="off" autocapitalize="off" spellcheck="false"
           placeholder="Search, or type any username" aria-label="Search people you follow, or type any username">
         <button id="add" hidden>Add</button>
@@ -113,17 +115,26 @@
     </div>
   </main>
 
-  <main id="setup-view" hidden>
+  <main id="sign-in-view" hidden>
     <div class="intro">
-      <h2>Add a GitHub token to get started</h2>
-      <p>The app needs a token to read public data from GitHub. It stays on this computer.</p>
+      <h2>Find repos through people whose taste you trust</h2>
+      <p>Pick a few people on GitHub. Circle Feed shows what they star and make, and can reach out to the people they follow.</p>
     </div>
-    <ol>
-      <li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a>.
-        Keep repository access on public repositories and add no extra permissions.</li>
-      <li>Copy <code>.env.example</code> to <code>.env</code> and paste the token after <code>GITHUB_TOKEN=</code></li>
-      <li>Restart the app and reload this page.</li>
-    </ol>
+    <div class="intro">
+      <a class="button primary" href="/auth/login">Sign in with GitHub</a>
+      <p class="small">Circle Feed can only read public information. Your picks and feed are kept in this browser.</p>
+    </div>
+    <details>
+      <summary>Use a token instead</summary>
+      <form id="token-form" class="panel">
+        <p class="small"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a>
+          for public repositories, with no extra permissions. It stays in this browser.</p>
+        <div class="with-button">
+          <input id="token" type="password" autocomplete="off" placeholder="Token" aria-label="GitHub token" required>
+          <button>Continue</button>
+        </div>
+      </form>
+    </details>
   </main>
 </body>
 </html>

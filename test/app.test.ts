@@ -1,5 +1,11 @@
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import 'fake-indexeddb/auto';
+import { openDatabase } from '../src/db.ts';
+import { buildFeed, type FeedOptions } from '../src/feed.ts';
+import * as github from '../src/github.ts';
+import { Store } from '../src/store.ts';
+import { Sync } from '../src/sync.ts';
 import { startFakeGitHub, daysAgo, type World } from './fake-github.ts';
 
 const world: World = {
@@ -25,22 +31,20 @@ const world: World = {
 };
 
 const fake = await startFakeGitHub(world);
-process.env.GITHUB_GRAPHQL_URL = fake.url;
-process.env.GITHUB_TOKEN = 'test';
-const github = await import('../src/github.ts');
-const { Store } = await import('../src/store.ts');
-const { Sync } = await import('../src/sync.ts');
-const { buildFeed } = await import('../src/feed.ts');
-type FeedOptions = import('../src/feed.ts').FeedOptions;
+const realFetch = globalThis.fetch;
+globalThis.fetch = (url, init) => realFetch(String(url).startsWith('https://api.github.com/') ? fake.url : url, init);
 
 after(() => fake.close());
 beforeEach(() => Object.assign(fake.control, { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200 }));
 
 const person = (login: string) => ({ login, name: null, avatarUrl: 'https://a/x' });
 
+let databases = 0;
+const newStore = async () => new Store(await openDatabase(`test-${databases++}`));
+
 async function synced(...picks: string[]) {
-  const store = new Store(':memory:');
-  store.setPicks(picks.map(person));
+  const store = await newStore();
+  await store.setPicks(picks.map(person));
   const sync = new Sync(store);
   await sync.start();
   return { store, sync };
@@ -49,9 +53,8 @@ async function synced(...picks: string[]) {
 const defaults: FeedOptions = {
   sort: 'best', kinds: ['star', 'created'], language: '', search: '', maxStars: 0, createdWithinDays: 0, hideStarred: true,
 };
-type Store = InstanceType<typeof Store>;
 const names = (store: Store, reach: 1 | 2, overlap = 1, options: Partial<FeedOptions> = {}, days = 30) =>
-  buildFeed(store.getSignals({ reach, overlap, since: daysAgo(days) }), { ...defaults, ...options }).items.map((i) => i.name);
+  buildFeed(store.getSignals({ reach, overlap, since: daysAgo(days) }), { ...defaults, ...options }).items.map((i) => i.repo.name);
 
 test('distance and overlap decide who is in the feed', async () => {
   const { store, sync } = await synced('alice', 'bob');
@@ -65,8 +68,8 @@ test('distance and overlap decide who is in the feed', async () => {
 test('private repos and stars on your own repo never show up', async () => {
   const { store } = await synced('alice');
   const signals = store.getSignals({ reach: 1, overlap: 1, since: daysAgo(30) });
-  assert.ok(!signals.some((s) => s.repoName === 'x/secret'));
-  assert.deepEqual(signals.filter((s) => s.repoName === 'alice/own').map((s) => s.kind).sort(), ['created', 'release']);
+  assert.ok(!signals.some((s) => s.repo.name === 'x/secret'));
+  assert.deepEqual(signals.filter((s) => s.repo.name === 'alice/own').map((s) => s.kind).sort(), ['created', 'release']);
 });
 
 test('small finds rank above famous repos', async () => {
@@ -88,13 +91,13 @@ test('filters', async () => {
 
 test('removing a pick removes their circle, and unstarred repos disappear', async () => {
   const { store, sync } = await synced('alice', 'bob');
-  store.setPicks([person('bob')]);
+  await store.setPicks([person('bob')]);
   assert.ok(!names(store, 2).includes('x/one'));
 
   const { activity } = await github.getActivity(['bob']);
   activity[0].events = activity[0].events.filter((e) => e.repo.name !== 'x/huge');
   activity[0].oldestStarSeen = daysAgo(90);
-  store.saveActivity(['bob'], activity, Date.now());
+  await store.saveActivity(['bob'], activity, Date.now());
   assert.ok(!names(store, 1).includes('x/huge'));
   assert.equal(sync.status.running, false);
 });
@@ -108,7 +111,7 @@ test('requests that are too heavy are split', async () => {
 test('a nearly used up limit pauses the sync but keeps what was fetched', async () => {
   fake.control.remaining = 50;
   const { store, sync } = await synced('alice');
-  assert.match(sync.status.error!, /resets at/);
+  assert.match(sync.status.error!.message, /resets at/);
   assert.ok(names(store, 1).includes('x/small'));
 
   fake.control.remaining = 4900;
@@ -125,11 +128,11 @@ test('a second sync right away asks for nothing', async () => {
 });
 
 test('changing picks during a sync includes the new pick', async () => {
-  const store = new Store(':memory:');
-  store.setPicks([person('bob')]);
+  const store = await newStore();
+  await store.setPicks([person('bob')]);
   const sync = new Sync(store);
   const running = sync.start();
-  store.setPicks([person('alice')]);
+  await store.setPicks([person('alice')]);
   void sync.start();
   await running;
   assert.ok(names(store, 2).includes('x/one'));
@@ -141,5 +144,26 @@ test('bad tokens and unknown people give clear answers', async () => {
   assert.match(store.getPicks().find((p) => p.login === 'ghost')!.problem!, /can no longer find/);
   fake.control.status = 401;
   const { sync } = await synced('alice');
-  assert.match(sync.status.error!, /rejected the token/);
+  assert.match(sync.status.error!.message, /Sign in again/);
+});
+
+test('everything survives closing the page, and tidying removes what is out of reach', async () => {
+  const name = `test-${databases++}`;
+  const store = new Store(await openDatabase(name));
+  await store.setPicks([person('alice'), person('bob')]);
+  await new Sync(store).start();
+
+  const reopened = new Store(await openDatabase(name));
+  await reopened.load();
+  assert.deepEqual(names(reopened, 2), names(store, 2));
+  assert.ok(reopened.lastSync > 0);
+
+  await reopened.setPicks([person('bob')]);
+  await reopened.tidy();
+  await store.load();
+  await store.setPicks([person('alice'), person('bob')]);
+  assert.ok(!names(store, 2).includes('x/one'));
+
+  await store.clear();
+  assert.deepEqual([store.getPicks(), store.lastSync, names(store, 2)], [[], 0, []]);
 });

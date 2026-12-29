@@ -1,29 +1,39 @@
-// Fetches news from the circle and stores it. One sync runs at a time.
+// Fetches news from the circle and stores it. One sync runs at a time, across tabs too.
 
-import { getActivity, getFollowing } from './github.ts';
+import { getActivity, getFollowing, GitHubError } from './github.ts';
 import type { Store } from './store.ts';
 
 const HOUR = 60 * 60 * 1000;
 const BATCH_SIZE = 10;
-
-export const MAX_FOLLOWING = Number(process.env.MAX_FOLLOWING ?? 1000); // read per pick
-export const MAX_PEOPLE = Number(process.env.MAX_PEOPLE ?? 1500); // checked per sync
+const MAX_FOLLOWING = 1000; // read per pick
 
 export interface SyncStatus {
   running: boolean;
   step: string;
   done: number;
   total: number;
-  error: string | null;
+  error: Error | null;
+}
+
+/** Runs the work unless another tab is already doing it. */
+async function onlyOneTab(work: () => Promise<void>) {
+  const locks = globalThis.navigator?.locks;
+  if (!locks) return work();
+  await locks.request('circle-feed-sync', { ifAvailable: true }, async (lock) => {
+    if (!lock) throw new GitHubError('other', 'The feed is updating in another tab.');
+    await work();
+  });
 }
 
 export class Sync {
   status: SyncStatus = { running: false, step: '', done: 0, total: 0, error: null };
   #store: Store;
+  #onChange: () => void;
   #again = false;
 
-  constructor(store: Store) {
+  constructor(store: Store, onChange: () => void = () => {}) {
     this.#store = store;
+    this.#onChange = onChange;
   }
 
   /** Starts a sync. If one is running, another follows it, to catch changed picks. */
@@ -32,50 +42,55 @@ export class Sync {
       this.#again = true;
       return;
     }
-    this.status = { running: true, step: 'Starting', done: 0, total: 0, error: null };
+    this.#update({ running: true, step: 'Starting', done: 0, total: 0, error: null });
+    let error: Error | null = null;
     try {
-      do {
-        this.#again = false;
-        await this.#run();
-      } while (this.#again);
-      this.#store.lastSync = Date.now();
-    } catch (error) {
-      this.status.error = (error as Error).message;
-    } finally {
-      this.status.running = false;
+      await onlyOneTab(async () => {
+        await this.#store.load(); // another tab may have been here since
+        do {
+          this.#again = false;
+          await this.#run();
+        } while (this.#again);
+        await this.#store.tidy();
+        await this.#store.setLastSync(Date.now());
+      });
+    } catch (reason) {
+      error = reason as Error;
     }
+    this.#update({ running: false, error });
   }
 
   async #run() {
     const now = Date.now();
 
     // Your picks first, so there is something to read quickly.
+    const due = new Set(this.#store.peopleToSync(now - HOUR));
     const picks = this.#store.getPicks().map((p) => p.login);
-    const duePeople = new Set(this.#store.peopleToSync(now - HOUR, MAX_PEOPLE));
-    await this.#fetchActivity(picks.filter((login) => duePeople.has(login)), 'Checking your picks');
+    await this.#fetchActivity(picks.filter((login) => due.has(login)), 'Checking your picks');
 
     const toExpand = this.#store.picksToExpand(now - 24 * HOUR);
-    this.#progress('Finding who they follow', 0, toExpand.length);
+    this.#update({ step: 'Finding who they follow', done: 0, total: toExpand.length });
     for (const login of toExpand) {
-      this.#store.saveFollowing(login, await getFollowing(login, MAX_FOLLOWING), now);
-      this.status.done++;
+      await this.#store.saveFollowing(login, await getFollowing(login, MAX_FOLLOWING), now);
+      this.#update({ done: this.status.done + 1 });
     }
 
-    await this.#fetchActivity(this.#store.peopleToSync(now - HOUR, MAX_PEOPLE), 'Checking people they follow');
+    await this.#fetchActivity(this.#store.peopleToSync(now - HOUR), 'Checking people they follow');
   }
 
   async #fetchActivity(logins: string[], step: string) {
-    this.#progress(step, 0, logins.length);
+    this.#update({ step, done: 0, total: logins.length });
     for (let i = 0; i < logins.length && !this.#again; i += BATCH_SIZE) {
       const batch = logins.slice(i, i + BATCH_SIZE);
       const { activity, checkBudget } = await getActivity(batch);
-      this.#store.saveActivity(batch, activity, Date.now());
-      this.status.done += batch.length;
+      await this.#store.saveActivity(batch, activity, Date.now());
+      this.#update({ done: this.status.done + batch.length });
       checkBudget();
     }
   }
 
-  #progress(step: string, done: number, total: number) {
-    Object.assign(this.status, { step, done, total });
+  #update(change: Partial<SyncStatus>) {
+    this.status = { ...this.status, ...change };
+    this.#onChange();
   }
 }
