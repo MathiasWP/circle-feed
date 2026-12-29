@@ -125,6 +125,16 @@ export class Store {
     return { picks, byOverlap };
   }
 
+  /** Up to `max` people at each distance: your picks, then those followed by `overlaps[i]` or more. */
+  peopleByDistance(overlaps: number[], max: number): Person[][] {
+    const rings: Person[][] = overlaps.map(() => []);
+    for (const { key, isPick, overlap } of this.#getCircle()) {
+      const ring = rings[isPick ? 0 : overlaps.findIndex((least, i) => i > 0 && overlap >= least)];
+      if (ring && ring.length < max) ring.push(this.#people.get(key)!);
+    }
+    return rings;
+  }
+
   picksToExpand(syncedBefore: number): string[] {
     return this.getPicks().filter((p) => p.followingSyncedAt < syncedBefore).map((p) => p.login);
   }

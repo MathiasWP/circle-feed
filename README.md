@@ -50,7 +50,7 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **When it updates.** When you save your picks, when you press Update, and when you open the page and the last update is over 12 hours old. The page has to stay open while it updates. If you close it or lose your connection, it carries on when you come back.
 
-**How far out.** The slider goes from your picks only, to people followed by at least 5, 4, 3 or 2 of your picks, to anyone they follow.
+**How far out.** Drag along the line of faces to go from your picks only, to people followed by at least 5, 4, 3 or 2 of your picks, to anyone they follow.
 
 **How it ranks.** A repo scores higher when more people starred it, when those people are closer to you, and when it happened recently. Repos that are already famous are pushed down. All the numbers are in `WEIGHTS` at the top of `src/feed.ts`.
 
@@ -58,16 +58,22 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **Privacy.** Signing in asks for no permissions, so GitHub only allows reading public information. The access token goes to the visitor's browser and is not stored on the server. Signing out removes the token, picks and feed from the browser. Picks don't follow you to another browser or device.
 
+**Shortcuts.** `j` and `k` move between repos and Enter opens one. `/` searches, `r` updates and `d` switches between light and dark.
+
 ## Code
 
 | File | What it does |
 | --- | --- |
 | `src/app.ts` | The page |
+| `src/rail.ts` | The line of faces you drag along to choose how far out to go |
 | `src/github.ts` | Queries to GitHub |
 | `src/sync.ts` | Decides who to check, and when |
 | `src/store.ts`, `src/db.ts` | What the app knows, saved in the browser |
 | `src/feed.ts` | Ranking and filters |
+| `src/theme.ts`, `public/theme.js` | Light and dark |
 | `src/session.ts` | Signing in, browser side |
 | `worker/index.ts` | Signing in, server side |
+
+The fonts are [Mona Sans](https://github.com/github/mona-sans) and [Monaspace](https://github.com/githubnext/monaspace), and many small design details are inspired by [Anthony Fu's design layer](https://github.com/antfu/design).
 
 Run the tests with `npm test` and `npm run check`. They use a pretend GitHub built from GitHub's published schema.
