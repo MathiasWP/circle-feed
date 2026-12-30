@@ -333,7 +333,7 @@ dialog[open]::backdrop { opacity: 1; }
 #find { position: sticky; top: 56px; z-index: 2; margin: 0 -20px; padding: 8px 20px; background: var(--page); }
 #find, #token-form div { display: flex; gap: 8px; }
 #find-message { padding: 6px 0; color: var(--muted); font-size: 13px; }
-#find-message:empty { display: none; }
+#silent:empty, #find-message:empty { display: none; }
 
 #candidates li + li { border-top: 1px solid var(--line); }
 #candidates label { position: relative; display: flex; align-items: center; gap: 12px; height: 60px; cursor: pointer; }

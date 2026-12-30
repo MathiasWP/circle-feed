@@ -1,7 +1,7 @@
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
-import { SIZES, trust, type Size } from '../src/circle.ts';
+import { SIZES, standing, support, type Size } from '../src/circle.ts';
 import { openDatabase } from '../src/db.ts';
 import { buildFeed, peopleBehind, sourcesOf, type FeedOptions } from '../src/feed.ts';
 import * as github from '../src/github.ts';
@@ -331,11 +331,37 @@ test('scouts can bring in someone no pick follows, if enough of them agree', asy
 
 test('scouts never outvote your picks', () => {
   const votes = (count: number) => Array.from({ length: count }, () => ({ following: 150 }));
-  const everyScout = trust({ votes: votes(30), isFar: true, followers: 1500, starCount: 200 });
-  const byPicks = (count: number) => trust({ votes: votes(count), followers: 1500, starCount: 200 });
-  assert.ok(everyScout < byPicks(2));
-  assert.ok(everyScout > byPicks(1));
-  assert.ok(trust({ votes: votes(3), isFar: true, followers: 1500, starCount: 200 }) < byPicks(1));
+  assert.ok(support(votes(30), true) < support(votes(2)));
+  assert.ok(support(votes(3), true) < support(votes(1)));
+  assert.ok(support(votes(3), true) > support([{ following: 5000 }])); // but they beat a pick who follows everyone
+});
+
+test('who gets read does not depend on the alphabet', async () => {
+  const many = Array.from({ length: 60 }, (_, i) => `a${i}`);
+  Object.assign(world.users, { fan: { follows: ['zoe', ...many] }, zoe: { stars: [['x/one', 1]] } }, Object.fromEntries(many.map((name) => [name, {}])));
+  const store = await newStore();
+  await store.setPicks([person('fan')]);
+  await new Sync(store, () => {}, () => 'small').start();
+  assert.ok(store.getFriends().find((f) => f.person.login === 'zoe')!.person.activitySyncedAt > 0);
+});
+
+test('some followers is a good sign, fame is not', () => {
+  assert.ok(standing(1000) > standing(10));
+  assert.ok(standing(1000) > standing(50_000));
+  assert.ok(standing(50_000) > standing(500_000));
+});
+
+test('followers are learned while reading someone, not from a page of follows', async () => {
+  world.users.dan.followers = 1234;
+  const { store } = await synced('alice');
+  const friends = Object.fromEntries(store.getFriends().map((f) => [f.person.login, f.person.followers]));
+  assert.deepEqual(friends, { bob: 100, dan: 1234, erin: 100 });
+});
+
+test('it tells which picks add next to nothing', async () => {
+  world.users.quiet = {};
+  const { store } = await synced('alice', 'quiet');
+  assert.deepEqual(store.getSilentPicks().map((p) => p.login), ['quiet']);
 });
 
 test('a saved copy gives the same circle and feed, and leaves out the token', async () => {

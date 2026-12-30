@@ -8,8 +8,7 @@ export interface Person {
   login: string;
   name: string | null;
   avatarUrl: string;
-  followers?: number;
-  starCount?: number;
+  followers?: number; // only known once their activity has been read
 }
 
 export interface Repo {
@@ -40,6 +39,7 @@ export interface RepoEvent {
 
 export interface Activity {
   login: string;
+  followers?: number;
   events: RepoEvent[];
   oldestStarSeen: string | null;
   starsSeen: number;
@@ -195,18 +195,10 @@ export async function lookUpPerson(login: string): Promise<(Person & { following
   return { ...person, following: following.totalCount };
 }
 
-/** With what helps to judge them. More work for GitHub, so only where it is needed. */
-const JUDGED_PERSON = `${PERSON} followers { totalCount } starredRepositories { totalCount }`;
-
-function toPerson(node: any): Person {
-  const { login, name, avatarUrl, followers, starredRepositories } = node;
-  const person: Person = { login, name, avatarUrl };
-  if (followers) person.followers = followers.totalCount;
-  if (starredRepositories) person.starCount = starredRepositories.totalCount;
-  return person;
-}
-
-/** Who someone follows, up to `max`. Leave `login` out for the token's owner. */
+/**
+ * Who someone follows, up to `max`. Leave `login` out for the token's owner. Asks for nothing
+ * more about them, since GitHub times out on counting followers or stars for a whole page.
+ */
 export async function getFollowing(
   login: string | null,
   max: number,
@@ -214,33 +206,19 @@ export async function getFollowing(
   const people: Person[] = [];
   let after: string | null = null;
   let total = 0;
-  const fieldsWith = (person: string) => `following(first: 100, after: $after) {
-    totalCount pageInfo { hasNextPage endCursor } nodes { ${person} }
-  }`;
-  const ask = (person: string, tries: number) =>
-    request(
-      `query ($login: String!, $after: String) {
-        owner: user(login: $login) { ${fieldsWith(person)} } rateLimit { cost limit remaining resetAt }
-      }`,
-      { login, after },
-      tries,
-    );
+  const fields = `{ following(first: 100, after: $after) {
+    totalCount pageInfo { hasNextPage endCursor } nodes { ${PERSON} }
+  } } rateLimit { cost limit remaining resetAt }`;
 
   while (people.length < max) {
     const data: any = login
-      ? await ask(JUDGED_PERSON, 1).catch((error) => {
-          if (isTooSlow(error)) return ask(PERSON, 2);
-          throw error;
-        })
-      : await request(
-          `query ($after: String) { owner: viewer { ${fieldsWith(PERSON)} } rateLimit { cost limit remaining resetAt } }`,
-          { after },
-        );
+      ? await request(`query ($login: String!, $after: String) { owner: user(login: $login) ${fields} }`, { login, after })
+      : await request(`query ($after: String) { owner: viewer ${fields} }`, { after });
 
     if (!data.owner) return null;
     const page = data.owner.following;
     total = page.totalCount;
-    people.push(...page.nodes.filter(Boolean).map(toPerson));
+    people.push(...page.nodes.filter(Boolean));
     if (!page.pageInfo.hasNextPage) break;
     checkBudget(data.rateLimit);
     after = page.pageInfo.endCursor;
@@ -274,11 +252,12 @@ export interface Ask {
   created: number;
   releases: number;
   topics: number;
+  followers?: boolean; // how many they have, which hardly changes
 }
 
 export const ASK = {
-  pick: { stars: 30, created: 5, releases: 0, topics: 6 },
-  friend: { stars: 20, created: 3, releases: 0, topics: 6 },
+  pick: { stars: 30, created: 5, releases: 0, topics: 6, followers: true },
+  friend: { stars: 20, created: 3, releases: 0, topics: 6, followers: true },
   /** For people read before, where only the last few things can be new. */
   update: { stars: 6, created: 2, releases: 0, topics: 6 },
   /** For people GitHub is too slow to answer everything about. */
@@ -288,7 +267,8 @@ export const ASK = {
 const repoFragment = ({ topics }: Ask) => `fragment repo on Repository { ${REPO_FIELDS}
   ${topics ? `repositoryTopics(first: ${topics}) { nodes { topic { name } } }` : ''} }`;
 
-const userFields = ({ stars, created, releases }: Ask) => `
+const userFields = ({ stars, created, releases, followers }: Ask) => `
+  ${followers ? 'followers { totalCount }' : ''}
   starredRepositories(first: ${stars}, orderBy: { field: STARRED_AT, direction: DESC }) {
     edges { starredAt node { ...repo } }
   }
@@ -342,7 +322,7 @@ function toActivity(login: string, user: any): Activity {
     }
   }
 
-  return { login, events, oldestStarSeen, starsSeen: user.starredRepositories?.edges?.length ?? 0 };
+  return { login, followers: user.followers?.totalCount, events, oldestStarSeen, starsSeen: user.starredRepositories?.edges?.length ?? 0 };
 }
 
 interface ActivityResult {

@@ -52,11 +52,11 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **When it updates.** When you save your picks or press Update. It also catches up quietly when you open the page: picks after an hour, everyone else after 12. Only people who could be in your circle are checked. The page has to stay open meanwhile, and it carries on where it left off if it was cut short.
 
-**Your circle.** Everyone your picks follow is a candidate, and the most valuable 25, 75 or 200 of them make it in. Someone ranks higher when more of your picks follow them (a pick who follows few people counts more), when they star the same repos as you and your picks (shared small repos count more than famous ones), and when they star regularly without starring everything. The 30 best of them also act as scouts: someone at least 3 of them follow becomes a candidate too, even if none of your picks follows them. The app reads twice as many people as fit, then keeps the best half. Tap the faces to see who is in and why, to turn someone into a pick, or to hide them. The numbers are in `src/circle.ts`.
+**Your circle.** Everyone your picks follow is a candidate, and the most valuable 25, 75 or 200 of them make it in. Someone ranks higher when more of your picks follow them (a pick who follows few people counts more), when they star the same repos as you and your picks (shared small repos count more than famous ones), and when they star regularly without starring everything. Having some followers helps, being famous doesn't. The 30 best of them also act as scouts: someone at least 3 of them follow becomes a candidate too, even if none of your picks follows them. The app reads twice as many people as fit, then keeps the best half. Tap the faces to see who is in and why, to turn someone into a pick, or to hide them. The numbers are in `src/circle.ts`.
 
 **Where repos come from.** Each repo shows which of your picks led to it through people around them. Tap a pick's name to see only what they bring in.
 
-**How it ranks.** A repo scores higher when more people starred it, when those people are closer to you, and when it happened recently. Repos that are already famous are pushed down. All the numbers are in `WEIGHTS` at the top of `src/feed.ts`.
+**How it ranks.** A repo scores higher when more people starred it, when those people are closer to you, and when it happened recently. Repos that are already famous are pushed down. Making a repo only counts for much once others have starred it, and each further repo from the same person counts a little less, so nobody fills the top alone. All the numbers are in `WEIGHTS` at the top of `src/feed.ts`.
 
 **Limits.** It reads up to 1,000 follows per pick. If GitHub's hourly limit is close, it pauses and tells you when the limit resets.
 
@@ -79,4 +79,4 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 The font is [Mona Sans](https://github.com/github/mona-sans).
 
-Run the tests with `npm test` and `npm run check`. They use a pretend GitHub built from GitHub's published schema.
+Run the tests with `npm test` and `npm run check`. They use a pretend GitHub built from GitHub's published schema. `test/real.test.ts` checks the ranking on a real circle of 522 people and 6,000 repos, with all names replaced by numbers.

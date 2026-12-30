@@ -8,6 +8,7 @@ export const WEIGHTS = {
   kind: { star: 1, created: 1.2, release: 0.4 } satisfies Record<EventKind, number>,
   halfLifeDays: 14, // a signal counts half as much after this long
   popularity: 1.5, // higher pushes already famous repos further down. 0 turns it off
+  variety: 0.75, // each further repo led by the same person counts this much of the one before
 };
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -27,6 +28,7 @@ export interface FeedItem {
   repo: Repo;
   latest: string;
   score: number;
+  lead: string; // who counted most
   signals: Signal[];
 }
 
@@ -38,9 +40,18 @@ export interface FeedPerson {
   detail: string | null;
 }
 
-function signalWeight({ weight, kind, at }: Signal, now: number): number {
+/**
+ * Starring someone else's repo recommends it. Making one doesn't, until others star it: most new
+ * repos are experiments and bug reports. From 0.2 without stars up to 1 at twenty.
+ */
+const proof = (stars: number) => 0.2 + 0.8 * Math.min(1, Math.log10(1 + stars) / Math.log10(21));
+
+/** Repos with up to a few hundred stars are all about equally new to you. Famous ones aren't. */
+const fame = (stars: number) => (Math.log10(stars + 100) / 2) ** WEIGHTS.popularity;
+
+function signalWeight({ weight, kind, at, repo }: Signal, now: number): number {
   const ageDays = Math.max(0, now - Date.parse(at)) / DAY;
-  return weight * WEIGHTS.kind[kind] * 0.5 ** (ageDays / WEIGHTS.halfLifeDays);
+  return (kind === 'created' ? proof(repo.stars) : 1) * weight * WEIGHTS.kind[kind] * 0.5 ** (ageDays / WEIGHTS.halfLifeDays);
 }
 
 /** One person counts once per repo, by the strongest thing they did. Strongest person first. */
@@ -121,22 +132,31 @@ export function buildFeed(signals: Signal[], options: FeedOptions, now = Date.no
     if (repo.language) languages.set(repo.language, (languages.get(repo.language) ?? 0) + 1);
     if (options.language && repo.language !== options.language) continue;
 
-    const total =
-      group.length === 1
-        ? signalWeight(group[0], now) // most repos, so worth the shortcut
-        : strongest(group, now).reduce((sum, { weight }) => sum + weight, 0);
+    const people = strongest(group, now);
+    const total = people.reduce((sum, { weight }) => sum + weight, 0);
 
     items.push({
       repo,
       latest: group.reduce((latest, { at }) => (at > latest ? at : latest), ''),
-      score: total / Math.log10(repo.stars + 10) ** WEIGHTS.popularity,
+      score: total / fame(repo.stars),
+      lead: people[0].signal.person.login,
       signals: group,
     });
   }
 
   // ISO dates sort correctly as plain text.
   if (options.sort === 'new') items.sort((a, b) => (a.latest < b.latest ? 1 : a.latest > b.latest ? -1 : 0));
-  else items.sort((a, b) => b.score - a.score);
+  else {
+    // Without this, someone who starred or made ten things today would fill the top.
+    const byScore = (a: FeedItem, b: FeedItem) => b.score - a.score;
+    const seen = new Map<string, number>();
+    for (const item of items.sort(byScore)) {
+      const before = seen.get(item.lead) ?? 0;
+      seen.set(item.lead, before + 1);
+      item.score *= WEIGHTS.variety ** before;
+    }
+    items.sort(byScore);
+  }
   return {
     items,
     languages: [...languages].sort((a, b) => b[1] - a[1]).map(([name]) => name),

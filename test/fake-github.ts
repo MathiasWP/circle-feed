@@ -29,7 +29,6 @@ export interface FakeUser {
   follows?: string[];
   stars?: [repo: string, daysAgo: number][];
   followers?: number;
-  starCount?: number;
 }
 export interface World {
   viewer: string;
@@ -42,6 +41,7 @@ export const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toIS
 export async function startFakeGitHub(world: World) {
   const control = { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200, delay: 0, tooSlowFor: [] as string[], unanswerable: [] as string[], cost: null as null | ((query: string) => number) };
 
+  const byName = (name: string) => world.repos.find((r) => r.name === name)!;
   const repo = (r: FakeRepo) => ({
     __typename: 'Repository',
     id: `id:${r.name}`,
@@ -82,12 +82,11 @@ export async function startFakeGitHub(world: World) {
       },
       followers: () => ({ totalCount: u.followers ?? 100 }),
       starredRepositories: ({ first = 0 }: { first?: number }) => ({
-        totalCount: u.starCount ?? 50,
-        nodes: (u.stars ?? []).slice(0, first).map(([name]) => repo(world.repos.find((r) => r.name === name)!)),
+        nodes: (u.stars ?? []).slice(0, first).map(([name]) => repo(byName(name))),
         edges: [...(u.stars ?? [])]
           .sort((a, b) => a[1] - b[1])
           .slice(0, first)
-          .map(([name, days]) => ({ starredAt: daysAgo(days), node: repo(world.repos.find((r) => r.name === name)!) })),
+          .map(([name, days]) => ({ starredAt: daysAgo(days), node: repo(byName(name)) })),
       }),
       repositories: ({ first }: { first: number }) => ({
         nodes: world.repos.filter((r) => r.name.startsWith(`${found}/`)).slice(0, first).map(repo),
@@ -108,6 +107,8 @@ export async function startFakeGitHub(world: World) {
     const { cost } = control;
     if (cost) await new Promise((r) => setTimeout(r, cost(query)));
     if (isFull && asked.some((login) => control.tooSlowFor.includes(login))) return res.writeHead(502).end();
+    // As the real one does: counting something for everyone on a page of follows takes too long.
+    if (/following\([^{]*\{[^}]*\}\s*nodes \{[^}]*totalCount/.test(query)) return res.writeHead(502).end();
     if (query.includes('starredRepositories') && asked.some((l) => control.unanswerable.includes(l))) return void res.destroy();
     const result = await graphql({
       schema,
