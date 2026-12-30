@@ -1,12 +1,12 @@
 // Everything the app knows, held in memory and saved to the browser's database.
 
-import { habits, READ_FACTOR, SCOUTS, SIZES, taste, trust, value, type Known, type Size, type Star } from './circle.ts';
+import { habits, READ_FACTOR, SCOUTS, SIZES, standing, support, taste, value, type Size, type Star } from './circle.ts';
 import type { Database } from './db.ts';
 import type { Activity, EventKind, Person, Repo, Usage } from './github.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
 const KEEP_DAYS = 366; // the longest period the feed offers
-const DATA_VERSION = 3; // raise it when people or repos gain new details, and all are read again once
+export const DATA_VERSION = 4; // raise it when people or repos gain new details, and all are read again once
 
 export interface PersonRecord extends Person {
   key: string; // lowercase login
@@ -60,7 +60,7 @@ export interface Friend {
   followedBy: PersonRecord[]; // your picks
   scouts: PersonRecord[]; // people in your circle who led to them, when no pick follows them
   shared: number; // stars in common with you and your picks
-  trust: number;
+  support: number; // how strongly they are vouched for, known before reading them
   value: number;
 }
 
@@ -120,17 +120,13 @@ export class Store {
   }
 
   /** Adds or refreshes someone's name and picture, keeping what is known about them. */
-  #remember({ login, name, avatarUrl, followers, starCount }: Person): PersonRecord {
+  #remember({ login, name, avatarUrl }: Person): PersonRecord {
     const key = toKey(login);
     const known: PersonRecord = this.#people.get(key) ?? {
       login, name, avatarUrl,
       key, following: null, follows: [], problem: null, followingSyncedAt: 0, activitySyncedAt: 0, events: [],
     };
-    const person: PersonRecord = {
-      ...known, login, name, avatarUrl,
-      followers: followers ?? known.followers,
-      starCount: starCount ?? known.starCount,
-    };
+    const person: PersonRecord = { ...known, login, name, avatarUrl };
     this.#people.set(key, person);
     return person;
   }
@@ -141,6 +137,11 @@ export class Store {
 
   getPicks(): PersonRecord[] {
     return this.#meta.picks.flatMap((key) => this.#people.get(key) ?? []);
+  }
+
+  /** Picks who add next to nothing, because they follow nobody and haven't starred anything in a year. */
+  getSilentPicks(): PersonRecord[] {
+    return this.getPicks().filter((p) => p.activitySyncedAt && p.following === 0 && !p.events.some((e) => e.kind === 'star'));
   }
 
   async setPicks(people: Person[]) {
@@ -156,12 +157,11 @@ export class Store {
     const skip = new Set([...this.#meta.picks, ...(this.#meta.hidden ?? [])]);
     const judge = this.#makeJudge();
 
-    const near = [...this.#followedBy(this.getPicks(), skip)].flatMap(([key, followedBy]) => {
-      const votes = followedBy.map(({ following }) => ({ following }));
-      return judge(key, { votes }, followedBy, []);
-    });
+    const near = [...this.#followedBy(this.getPicks(), skip)].flatMap(([key, picks]) => judge(key, support(picks), picks, []));
     near.sort(byValue);
 
+    // Scouts only bring in new people. Voting on those your picks follow too would favour
+    // whichever pick has the largest, most tightly knit crowd.
     const scouts = near.slice(0, SCOUTS.count);
     const say = new Map(scouts.map((s) => [s.person.key, 0.3 + 0.7 * (s.value / (scouts[0].value || 1))]));
     for (const friend of near) skip.add(friend.person.key);
@@ -169,7 +169,7 @@ export class Store {
       if (by.length < SCOUTS.agree) return [];
       const votes = by.map(({ following, key }) => ({ following, weight: say.get(key) }));
       const picks = this.getPicks().filter((pick) => by.some((scout) => pick.follows.includes(scout.key)));
-      return judge(key, { votes, isFar: true }, picks, by);
+      return judge(key, support(votes, true), picks, by);
     });
 
     this.#friends = [...near, ...far].sort(byValue);
@@ -213,15 +213,15 @@ export class Store {
     const typical = tastes.reduce((sum, t) => sum + t, 0) / (tastes.length || 1) || 1;
     const now = Date.now();
 
-    return (key: string, known: Known, followedBy: PersonRecord[], scouts: PersonRecord[]): Friend[] => {
+    return (key: string, support: number, followedBy: PersonRecord[], scouts: PersonRecord[]): Friend[] => {
       const person = this.#people.get(key);
       if (!person) return [];
       const stars = starsOf(person);
       const { shared, score } = taste(stars, liked);
-      const trusted = trust({ ...known, followers: person.followers, starCount: person.starCount });
       // Not read yet: assume the middle, so they neither lead nor fall behind.
       const habit = person.activitySyncedAt ? habits(stars, now) : 0.5;
-      return [{ person, followedBy, scouts, shared, trust: trusted, value: value(trusted, score, typical, habit) }];
+      const total = value(support * standing(person.followers), score, typical, habit);
+      return [{ person, followedBy, scouts, shared, support, value: total }];
     };
   }
 
@@ -267,12 +267,19 @@ export class Store {
   }
 
   /**
-   * People whose stars to read, picks first. For friends it goes by trust alone, which doesn't
-   * shift as stars come in, and reads some more than fit so the best of them can be chosen.
+   * People whose stars to read, picks first. For friends it goes by support alone, which doesn't
+   * shift as they are read, and reads some more than fit so the best of them can be chosen.
    */
   peopleToSync(syncedBefore: number, size: Size, releases = false): PersonRecord[] {
+    // Many are equally well vouched for. Then it goes by their place in your picks' lists,
+    // since going by name would leave out everyone late in the alphabet.
+    const place = new Map<string, number>();
+    for (const { follows } of this.getPicks()) {
+      follows.forEach((key, i) => place.set(key, Math.min(i, place.get(key) ?? Infinity)));
+    }
+    const placeOf = ({ person }: Friend) => place.get(person.key) ?? Infinity;
     const friends = [...this.getFriends()]
-      .sort((a, b) => b.trust - a.trust || (a.person.key < b.person.key ? -1 : 1))
+      .sort((a, b) => b.support - a.support || placeOf(a) - placeOf(b) || (a.person.key < b.person.key ? -1 : 1))
       .slice(0, SIZES[size] * READ_FACTOR)
       .map((f) => f.person);
     return [...this.getPicks(), ...friends].filter(
@@ -324,6 +331,7 @@ export class Store {
           events.set(id({ kind, repoId: repo.id }), { kind, at, detail, repoId: repo.id });
           repos.set(repo.id, repo);
         }
+        updated.followers = news.followers ?? person.followers;
         updated.events = [...events.values()].filter((e) => e.at >= oldest);
       }
       this.#people.set(person.key, updated);

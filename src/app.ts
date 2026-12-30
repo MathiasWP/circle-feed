@@ -688,6 +688,11 @@ function renderPeople() {
     ...Array.from({ length: Math.max(0, 5 - chosen.size) }, () => el('li', { className: 'slot', ariaHidden: 'true' }, el('i'))),
   );
 
+  const silent = store.getSilentPicks().filter((p) => chosen.has(p.key)).map((p) => p.login);
+  $('silent').textContent = silent.length
+    ? `You'll see little from ${new Intl.ListFormat('en').format(silent)}: no stars in the last year, and nobody they follow.`
+    : '';
+
   const search = key(cleanInput());
   const known = following ?? [];
   $('candidates').replaceChildren(
