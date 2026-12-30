@@ -60,7 +60,7 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **Limits.** It reads up to 1,000 follows per pick. If GitHub's hourly limit is close, it pauses and tells you when the limit resets.
 
-**Privacy.** Signing in asks for no permissions, so GitHub only allows reading public information. The access token goes to the visitor's browser and is not stored on the server. Signing out removes the token, picks and feed from the browser. Picks don't follow you to another browser or device.
+**Privacy.** Signing in asks for no permissions, so GitHub only allows reading public information. The access token goes to the visitor's browser and is not stored on the server. Signing out removes the token, picks and feed from the browser. Picks don't follow you to another browser or device. "Save my data as a file", at the bottom of the circle list, saves a copy without the token.
 
 **Shortcuts.** `j` and `k` move between repos and Enter opens one. `/` searches and `r` updates.
 
