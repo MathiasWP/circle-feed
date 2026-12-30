@@ -69,6 +69,7 @@
         </div>
         <input name="search" type="search" placeholder="Word or topic" aria-label="Word or topic" enterkeyhint="done">
         <div class="settings">
+          <label>Brought in by <select name="from"><option value="">Any pick</option></select></label>
           <label>Language <select name="language"><option value="">Any</option></select></label>
           <label>Stars
             <select name="maxStars">
@@ -105,6 +106,7 @@
       </div>
       <p class="note">The most valuable people your picks follow. They rank higher when more picks follow them, when they star what you and your picks star, and when they star often but not everything.</p>
       <ol id="friends"></ol>
+      <p id="usage" class="note"></p>
       <button id="unhide" class="plain" type="button" hidden></button>
     </dialog>
 

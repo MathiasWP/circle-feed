@@ -1,8 +1,8 @@
 // The page: sign-in, the feed, and choosing people.
 
-import { SIZES, type Size } from './circle.ts';
+import { READ_FACTOR, SIZES, type Size } from './circle.ts';
 import { openDatabase } from './db.ts';
-import { buildFeed, peopleBehind, type FeedItem, type FeedPerson } from './feed.ts';
+import { buildFeed, peopleBehind, sourcesOf, type FeedItem, type FeedPerson } from './feed.ts';
 import { getFollowing, GitHubError, lookUpPerson, setToken, type EventKind, type Person, type Repo } from './github.ts';
 import { finishSignIn, forgetToken, getToken, saveToken } from './session.ts';
 import { Store, type Friend } from './store.ts';
@@ -101,7 +101,7 @@ const store = new Store(
     throw error;
   }),
 );
-const sync = new Sync(store, onSyncChange, currentSize);
+const sync = new Sync(store, onSyncChange, currentSize, () => isChecked('release'));
 
 /** Shows progress, and refreshes the feed now and then as results come in. */
 function onSyncChange() {
@@ -154,7 +154,7 @@ function showStatus() {
 
   if (waiting) setStatus('GitHub asked for a short break');
   else if (running && quiet) setStatus('Catching up');
-  else if (running && progress > 0.25) setStatus(`${done.toLocaleString('en')} of ${total.toLocaleString('en')} people`);
+  else if (running && total && progress > 0.25) setStatus(`${Math.round((done / total) * 100)}%`);
   else if (running) setStatus(step);
   else if (sync.status.step && !checked) setStatus('Up to date');
   else setStatus(store.lastSync ? (age(store.lastSync) ? `Updated ${age(store.lastSync)!.short} ago` : 'Up to date') : '');
@@ -165,14 +165,22 @@ function showStatus() {
 /** The line above the list: how it is sorted, or what is going on while it grows. */
 function explainOrder() {
   const { running, quiet, done, total, progress, waiting } = sync.status;
-  let text = ORDERS[field('sort').value];
+  const from = field('from').value;
+  let text = from ? `What ${from} brings in, directly or through people they follow.` : ORDERS[field('sort').value];
   if (waiting) text = 'GitHub asked for a short break. This carries on by itself in about a minute.';
   else if (running && !quiet) {
     text = 'Finding the people your picks follow.';
-    if (progress > 0.25) text = `Reading what ${done.toLocaleString('en')} of ${total.toLocaleString('en')} people starred.`;
+    if (total && progress > 0.25) {
+      // More people are read than fit, so say why the numbers differ.
+      const room = SIZES[currentSize()];
+      const candidates = Math.min(room * READ_FACTOR, store.getFriends().length);
+      text = candidates > room ? `Reading ${candidates} people to find the best ${room} for your circle.` : 'Reading what your circle starred.';
+      text += ` ${Math.round((done / total) * 100)}% done.`;
+    }
     if (items.length >= 10) text += ' New repos show up when this is done.';
   }
-  $('order').textContent = text;
+  const all = el('button', { type: 'button', className: 'inline', onclick: () => showOnlyFrom('') }, 'Show all');
+  $('order').replaceChildren(text, ...(from ? [' ', all] : []));
 }
 
 /** Background updates stay out of the way, unless there is nothing to read yet. */
@@ -198,7 +206,7 @@ window.addEventListener('online', resume);
 const filters = $<HTMLFormElement>('filters');
 const field = (name: string) => filters.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement;
 const isChecked = (name: string) => (field(name) as HTMLInputElement).checked;
-const fieldNames = ['size', 'sort', 'days', 'search', 'language', 'maxStars', 'createdWithin', 'star', 'created', 'release', 'alreadyStarred', 'pictures'];
+const fieldNames = ['size', 'from', 'sort', 'days', 'search', 'language', 'maxStars', 'createdWithin', 'star', 'created', 'release', 'alreadyStarred', 'pictures'];
 
 const saved: Record<string, string | boolean> = (() => {
   try {
@@ -210,6 +218,7 @@ const saved: Record<string, string | boolean> = (() => {
 
 function restoreFilters() {
   if (saved.language) setLanguages([], String(saved.language));
+  setPickOptions(new Map());
   for (const name of fieldNames) {
     const input = field(name);
     if (!(name in saved)) continue;
@@ -268,6 +277,11 @@ function showFriends() {
     }),
   );
   if (!circle.length) $('friends').replaceChildren(el('li', { className: 'none' }, 'Only your picks are in the feed. Choose a bigger circle to see who joins.'));
+  const last = store.lastUpdate;
+  const count = (n: number) => n.toLocaleString('en');
+  $('usage').textContent = last
+    ? `The last update read ${plural(last.people, 'person', 'people')} in ${plural(last.seconds, 'second')}. It used ${count(last.points)} of your ${count(last.limit)} free GitHub points for this hour, and ${count(last.remaining)} are left.`
+    : '';
   $('unhide').hidden = !store.hiddenCount;
   $('unhide').textContent = `Bring back ${store.hiddenCount} hidden`;
 }
@@ -310,28 +324,49 @@ function setLanguages(languages: string[], selected: string) {
   select.value = selected;
 }
 
-const FILTER_FIELDS = ['search', 'language', 'maxStars', 'createdWithin'];
+const FILTER_FIELDS = ['from', 'search', 'language', 'maxStars', 'createdWithin'];
 const activeFilters = () => FILTER_FIELDS.filter((name) => !['', '0'].includes(field(name).value)).length;
 
 function clearFilters() {
   onTop.clear();
   (document.activeElement as HTMLElement | null)?.blur();
-  for (const name of FILTER_FIELDS) field(name).value = field(name) instanceof HTMLSelectElement && name !== 'language' ? '0' : '';
+  for (const name of FILTER_FIELDS) field(name).value = ['maxStars', 'createdWithin'].includes(name) ? '0' : '';
   saveFilters();
   showFeed();
 }
 $('clear-filters').onclick = clearFilters;
+
+/** The picks to choose from, with how many repos each one led to. */
+function setPickOptions(counts: Map<string, number>) {
+  const select = field('from') as HTMLSelectElement;
+  if (document.activeElement === select) return; // it may be open right now
+  const { value } = select;
+  const label = (login: string) => (counts.has(login) ? `${login} (${counts.get(login)!.toLocaleString('en')})` : login);
+  select.replaceChildren(new Option('Any pick', ''), ...store.getPicks().map(({ login }) => new Option(label(login), login)));
+  select.value = value;
+  if (select.selectedIndex < 0) select.value = ''; // no longer one of your picks
+}
+
+/** Shows only what one pick brings in, or everything again. */
+function showOnlyFrom(login: string) {
+  onTop.clear();
+  field('from').value = login;
+  saveFilters();
+  showFeed();
+  window.scrollTo(0, 0);
+}
 
 let typing: ReturnType<typeof setTimeout>;
 filters.addEventListener('input', (event) => {
   onTop.clear();
   saveFilters();
   clearTimeout(typing);
-  if ((event.target as HTMLInputElement).name === 'size') {
+  // A bigger circle, or releases, may need people to be read who haven't been yet.
+  if (['size', 'release'].includes((event.target as HTMLInputElement).name)) {
     showCircle();
     typing = setTimeout(() => {
       showFeed();
-      catchUp(false); // a bigger circle may bring in people not read yet
+      catchUp(false);
     });
     return;
   }
@@ -379,11 +414,11 @@ function whoDid(people: FeedPerson[]) {
 
   const parts: (Node | string)[] = picks.slice(0, 2).map(personLink);
   const more = people.length - parts.length;
-  if (more) parts.push(picks.length ? `${more} more in your circle` : `${more} people in your circle`);
+  if (more) parts.push(picks.length ? `${more} more` : `${more} people in your circle`);
   return joined(parts);
 }
 
-/** "Created by alice, starred by bob, carol and 3 more in your circle" */
+/** "Created by alice, starred by bob, carol and 3 more" */
 function why(people: FeedPerson[]) {
   const text = el('p');
   for (const kind of KINDS) {
@@ -396,6 +431,22 @@ function why(people: FeedPerson[]) {
     text.append(...whoDid(some));
   }
   return text;
+}
+
+/** "Through antfu (5), huntabyte (2) +1". Tapping a name shows what they bring in. */
+function through(item: FeedItem) {
+  const sources = sourcesOf(item);
+  if (!sources.length) return null;
+  const parts: (Node | string)[] = sources.slice(0, 2).map(({ login, people }) =>
+    el(
+      'span',
+      {},
+      el('button', { type: 'button', className: 'inline', title: `Show what ${login} brings in`, onclick: () => showOnlyFrom(login) }, login),
+      people > 1 ? ` (${people})` : null,
+    ),
+  );
+  const names = parts.flatMap((part, i) => (i ? [', ', part] : [part]));
+  return el('p', {}, 'Through ', ...names, sources.length > 2 ? ` +${sources.length - 2}` : null);
 }
 
 /** The website's address, if it is a real one and not GitHub itself. */
@@ -433,7 +484,8 @@ const rows = new Map<string, { version: string; row: HTMLElement }>();
 /** The row for a repo, reused while nothing about it has changed. */
 function rowFor(item: FeedItem) {
   const { stars, pictureUrl, websiteUrl } = item.repo;
-  const version = [item.latest, item.signals.length, stars, pictureUrl, websiteUrl].join();
+  const sources = sourcesOf(item).map((s) => s.login + s.people);
+  const version = [item.latest, item.signals.length, stars, pictureUrl, websiteUrl, ...sources].join();
   const known = rows.get(item.repo.id);
   if (known?.version === version) {
     known.row.classList.remove('fresh'); // only fade in the first time
@@ -485,7 +537,7 @@ function repoRow(item: FeedItem) {
     repo.pictureUrl ? picture('picture', repo.pictureUrl) : null,
     facts(repo),
     repo.topics.length ? el('div', { className: 'tags' }, ...repo.topics.map((topic) => el('span', {}, topic))) : null,
-    el('div', { className: 'who' }, faces(people.slice(0, 3)), why(people), time),
+    el('div', { className: 'who' }, faces(people.slice(0, 3)), el('div', {}, why(people), through(item)), time),
   );
 }
 
@@ -531,6 +583,7 @@ function findFeed() {
     sort: field('sort').value === 'new' ? 'new' : 'best',
     kinds: KINDS.filter(isChecked),
     search: field('search').value,
+    from: field('from').value,
     language: field('language').value,
     maxStars: Number(field('maxStars').value),
     createdWithinDays: Number(field('createdWithin').value),
@@ -553,6 +606,7 @@ function showFeed() {
   offerMore();
   explainOrder();
   setLanguages(feed.languages, field('language').value);
+  setPickOptions(feed.sources);
 
   const active = activeFilters();
   $('filter-count').textContent = String(active);

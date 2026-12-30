@@ -88,6 +88,10 @@ button:disabled { cursor: default; }
   .plain:enabled:hover { background: none; color: var(--ink); }
 }
 
+/* A button that reads as part of a sentence. */
+.inline { position: relative; z-index: 1; display: inline; height: auto; margin: -6px 0; padding: 6px 0; border: 0; border-radius: 4px; color: var(--ink); text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; white-space: normal; user-select: auto; -webkit-user-select: auto; }
+.inline:enabled:hover, .inline:active { background: none; text-decoration-color: currentColor; }
+
 input[type=search], input[type=password] {
   width: 100%;
   min-width: 0;
@@ -189,6 +193,7 @@ h1 a { text-decoration: none; }
 #friends .plain { width: 34px; margin: 0 -9px 0 -8px; padding: 0; }
 #friends svg { width: 14px; height: 14px; }
 #friends .none { color: var(--muted); }
+#usage { padding: 16px 0 4px; border-top: 1px solid var(--line); }
 #unhide { margin: 8px 0 0 -8px; }
 
 /* ---------- Sorting and filters ---------- */
@@ -266,7 +271,8 @@ dialog[open]::backdrop { opacity: 1; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
 
 .who { display: flex; gap: 8px; margin-top: 14px; color: var(--muted); font-size: 14px; line-height: 20px; }
-.who p { flex: 1; overflow-wrap: anywhere; }
+.who > div:not(.faces) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.who p + p { margin-top: 2px; }
 .who a { position: relative; z-index: 1; padding: 6px 0; color: var(--ink); font-weight: 500; text-decoration: none; }
 .who time { flex: none; margin-left: 8px; font-variant-numeric: tabular-nums; }
 .who .faces img { width: 20px; height: 20px; }
