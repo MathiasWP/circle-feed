@@ -52,9 +52,9 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **When it updates.** When you save your picks or press Update. It also catches up quietly when you open the page: picks after an hour, everyone else after 12. Only people who could be in your circle are checked. The page has to stay open meanwhile, and it carries on where it left off if it was cut short.
 
-**Your circle.** Everyone your picks follow is a candidate, and the most valuable 25, 75 or 200 of them make it in. Someone ranks higher when more of your picks follow them (a pick who follows few people counts more), when they star the same repos as you and your picks (shared small repos count more than famous ones), and when they star regularly without starring everything. The app reads twice as many people as fit, then keeps the best half. Tap the faces to see who is in and why, to turn someone into a pick, or to hide them. The numbers are in `src/circle.ts`.
+**Your circle.** Everyone your picks follow is a candidate, and the most valuable 25, 75 or 200 of them make it in. Someone ranks higher when more of your picks follow them (a pick who follows few people counts more), when they star the same repos as you and your picks (shared small repos count more than famous ones), and when they star regularly without starring everything. The 30 best of them also act as scouts: someone at least 3 of them follow becomes a candidate too, even if none of your picks follows them. The app reads twice as many people as fit, then keeps the best half. Tap the faces to see who is in and why, to turn someone into a pick, or to hide them. The numbers are in `src/circle.ts`.
 
-**Where repos come from.** Each repo shows which of your picks led to it through people they follow, and through how many. Tap a pick's name to see only what they bring in.
+**Where repos come from.** Each repo shows which of your picks led to it through people around them. Tap a pick's name to see only what they bring in.
 
 **How it ranks.** A repo scores higher when more people starred it, when those people are closer to you, and when it happened recently. Repos that are already famous are pushed down. All the numbers are in `WEIGHTS` at the top of `src/feed.ts`.
 

@@ -65,14 +65,19 @@ export function peopleBehind(item: FeedItem, now = Date.now()): FeedPerson[] {
   }));
 }
 
-/** Which picks led to a repo through people they follow, and through how many. Most first. */
-export function sourcesOf(item: FeedItem): { login: string; people: number }[] {
+/**
+ * Which picks led to a repo through others, the most responsible first. `isFar` when none of
+ * them follows anyone who starred it, but people in your circle do.
+ */
+export function sourcesOf(item: FeedItem): { logins: string[]; isFar: boolean } {
+  const others = item.signals.filter((s) => !s.isPick); // picks are already named as the ones who did it
+  const near = others.filter((s) => !s.isFar);
   const people = new Map<string, Set<string>>();
-  for (const { isPick, via, person } of item.signals) {
-    if (isPick) continue; // already named as the one who did it
+  for (const { via, person } of near.length ? near : others) {
     for (const login of via) people.set(login, (people.get(login) ?? new Set()).add(person.login));
   }
-  return [...people].map(([login, set]) => ({ login, people: set.size })).sort((a, b) => b.people - a.people);
+  const logins = [...people].sort((a, b) => b[1].size - a[1].size).map(([login]) => login);
+  return { logins, isFar: !near.length };
 }
 
 /** How many repos each pick led to, before any other filter. */
