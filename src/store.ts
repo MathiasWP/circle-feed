@@ -2,11 +2,12 @@
 
 import { habits, READ_FACTOR, SCOUTS, SIZES, standing, support, taste, value, type Size, type Star } from './circle.ts';
 import type { Database } from './db.ts';
-import type { Activity, EventKind, Person, Repo, Usage } from './github.ts';
+import { interestsOf, varied, type Interests } from './variety.ts';
+import type { EventKind, Made, Person, Pictures, Repo, RepoEvent, Stars, Usage } from './github.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
 const KEEP_DAYS = 366; // the longest period the feed offers
-export const DATA_VERSION = 4; // raise it when people or repos gain new details, and all are read again once
+export const DATA_VERSION = 5; // raise it when people or repos gain new details, and all are read again once
 
 export interface PersonRecord extends Person {
   key: string; // lowercase login
@@ -15,7 +16,8 @@ export interface PersonRecord extends Person {
   problem: string | null;
   followingSyncedAt: number;
   followsRead?: number; // at most this many of their follows were read. Missing means plenty
-  activitySyncedAt: number;
+  starsSyncedAt: number;
+  madeSyncedAt?: number; // when their own repos and followers were read
   hasReleases?: boolean; // read while releases were wanted
   events: { kind: EventKind; at: string; detail: string | null; repoId: string }[];
 }
@@ -51,6 +53,7 @@ export interface Signal {
   weight: number; // how much this person counts, where a pick is 1
   via: string[]; // the picks who led here: the ones following this person, or the pick itself
   isFar: boolean; // no pick follows them, but several in your circle do
+  interests?: Interests; // of the person
   repo: Repo;
 }
 
@@ -73,6 +76,7 @@ export class Store {
   #repos = new Map<string, Repo>();
   #meta: Meta = EMPTY;
   #friends: Friend[] | null = null; // worked out once, until something changes
+  #interests = new Map<string, Interests>(); // worked out along with them
 
   constructor(db: Database) {
     this.#db = db;
@@ -86,8 +90,9 @@ export class Store {
     this.#repos = new Map(repos.map((r) => [r.id, r]));
     this.#meta = meta ?? EMPTY;
     if (this.#meta.version !== DATA_VERSION) {
-      this.#meta = { ...this.#meta, lastSync: 0, version: DATA_VERSION };
-      for (const [key, person] of this.#people) this.#people.set(key, { ...person, activitySyncedAt: 0, followingSyncedAt: 0 });
+      this.#meta = { ...this.#meta, lastSync: 0, lastUpdate: undefined, version: DATA_VERSION };
+      if (this.#meta.myStars) this.#meta.myStars = { ...this.#meta.myStars, at: 0 };
+      for (const [key, person] of this.#people) this.#people.set(key, { ...person, starsSyncedAt: 0, madeSyncedAt: 0, followingSyncedAt: 0 });
     }
     this.#friends = null;
   }
@@ -124,7 +129,7 @@ export class Store {
     const key = toKey(login);
     const known: PersonRecord = this.#people.get(key) ?? {
       login, name, avatarUrl,
-      key, following: null, follows: [], problem: null, followingSyncedAt: 0, activitySyncedAt: 0, events: [],
+      key, following: null, follows: [], problem: null, followingSyncedAt: 0, starsSyncedAt: 0, events: [],
     };
     const person: PersonRecord = { ...known, login, name, avatarUrl };
     this.#people.set(key, person);
@@ -141,7 +146,7 @@ export class Store {
 
   /** Picks who add next to nothing, because they follow nobody and haven't starred anything in a year. */
   getSilentPicks(): PersonRecord[] {
-    return this.getPicks().filter((p) => p.activitySyncedAt && p.following === 0 && !p.events.some((e) => e.kind === 'star'));
+    return this.getPicks().filter((p) => p.starsSyncedAt && p.following === 0 && !p.events.some((e) => e.kind === 'star'));
   }
 
   async setPicks(people: Person[]) {
@@ -151,19 +156,24 @@ export class Store {
     await this.#db.save({ people: saved, meta: this.#meta });
   }
 
-  /** Everyone around your picks, most valuable first. See circle.ts for how. */
+  /**
+   * Everyone around your picks, most valuable first, with some variety among those who fit in a
+   * circle. See circle.ts and variety.ts for how.
+   */
   getFriends(): Friend[] {
     if (this.#friends) return this.#friends;
     const skip = new Set([...this.#meta.picks, ...(this.#meta.hidden ?? [])]);
     const judge = this.#makeJudge();
+    this.#interests = this.#findInterests();
+    const order = (friends: Friend[], count: number) => varied(friends.sort(byValue), (f) => this.#interests.get(f.person.key), count);
 
-    const near = [...this.#followedBy(this.getPicks(), skip)].flatMap(([key, picks]) => judge(key, support(picks), picks, []));
-    near.sort(byValue);
+    const near = order([...this.#followedBy(this.getPicks(), skip)].flatMap(([key, picks]) => judge(key, support(picks), picks, [])), SCOUTS.count);
 
     // Scouts only bring in new people. Voting on those your picks follow too would favour
     // whichever pick has the largest, most tightly knit crowd.
     const scouts = near.slice(0, SCOUTS.count);
-    const say = new Map(scouts.map((s) => [s.person.key, 0.3 + 0.7 * (s.value / (scouts[0].value || 1))]));
+    const best = Math.max(...scouts.map((s) => s.value)) || 1;
+    const say = new Map(scouts.map((s) => [s.person.key, 0.3 + 0.7 * (s.value / best)]));
     for (const friend of near) skip.add(friend.person.key);
     const far = [...this.#followedBy(scouts.map((s) => s.person), skip)].flatMap(([key, by]) => {
       if (by.length < SCOUTS.agree) return [];
@@ -172,8 +182,16 @@ export class Store {
       return judge(key, support(votes, true), picks, by);
     });
 
-    this.#friends = [...near, ...far].sort(byValue);
+    this.#friends = order([...near, ...far], SIZES.large);
     return this.#friends;
+  }
+
+  #findInterests() {
+    const starred = [...this.#people.values()].map((person): [string, Repo[]] => [
+      person.key,
+      person.events.flatMap((e) => (e.kind === 'star' && this.#repos.get(e.repoId)) || []),
+    ]);
+    return interestsOf(new Map(starred.filter(([, repos]) => repos.length)));
   }
 
   /** Who each person is followed by, among the given people. */
@@ -196,7 +214,7 @@ export class Store {
     const liked = new Map<string, number>();
     const like = (id: string, weight: number) => liked.set(id, (liked.get(id) ?? 0) + weight);
     for (const pick of picks) for (const e of pick.events) if (e.kind === 'star') like(e.repoId, 1);
-    for (const id of this.#meta.myStars?.ids ?? []) like(id, 2);
+    for (const id of (this.#meta.myStars?.ids ?? []).slice(0, 100)) like(id, 2); // the latest say most
 
     const starsOf = (person: PersonRecord): Star[] =>
       person.events.flatMap((e) => {
@@ -218,8 +236,8 @@ export class Store {
       if (!person) return [];
       const stars = starsOf(person);
       const { shared, score } = taste(stars, liked);
-      // Not read yet: assume the middle, so they neither lead nor fall behind.
-      const habit = person.activitySyncedAt ? habits(stars, now) : 0.5;
+      // Someone who hasn't been read adds nothing yet, so they come after those who have.
+      const habit = person.starsSyncedAt ? habits(stars, now) : 0.1;
       const total = value(support * standing(person.followers), score, typical, habit);
       return [{ person, followedBy, scouts, shared, support, value: total }];
     };
@@ -248,7 +266,10 @@ export class Store {
   async setMyStars(ids: string[], at: number) {
     this.#meta = { ...this.#meta, myStars: { ids, at } };
     this.#friends = null;
-    await this.#db.save({ meta: this.#meta });
+    const mine = new Set(ids);
+    const repos = [...this.#repos.values()].filter((r) => r.starredByMe !== mine.has(r.id)).map((r) => ({ ...r, starredByMe: mine.has(r.id) }));
+    for (const repo of repos) this.#repos.set(repo.id, repo);
+    await this.#db.save({ repos, meta: this.#meta });
   }
 
   picksToExpand(syncedBefore: number): string[] {
@@ -270,7 +291,7 @@ export class Store {
    * People whose stars to read, picks first. For friends it goes by support alone, which doesn't
    * shift as they are read, and reads some more than fit so the best of them can be chosen.
    */
-  peopleToSync(syncedBefore: number, size: Size, releases = false): PersonRecord[] {
+  peopleToSync(syncedBefore: number, size: Size): PersonRecord[] {
     // Many are equally well vouched for. Then it goes by their place in your picks' lists,
     // since going by name would leave out everyone late in the alphabet.
     const place = new Map<string, number>();
@@ -279,11 +300,18 @@ export class Store {
     }
     const placeOf = ({ person }: Friend) => place.get(person.key) ?? Infinity;
     const friends = [...this.getFriends()]
-      .sort((a, b) => b.support - a.support || placeOf(a) - placeOf(b) || (a.person.key < b.person.key ? -1 : 1))
-      .slice(0, SIZES[size] * READ_FACTOR)
-      .map((f) => f.person);
-    return [...this.getPicks(), ...friends].filter(
-      (p) => p.activitySyncedAt < syncedBefore || (releases && !p.hasReleases),
+      .sort((a, b) => b.support - a.support || placeOf(a) - placeOf(b) || (a.person.key < b.person.key ? -1 : 1));
+    const room = SIZES[size];
+    // Scouts' finds have places of their own, or those your picks follow would take them all.
+    const near = friends.filter((f) => !f.scouts.length).slice(0, room * READ_FACTOR);
+    const found = friends.filter((f) => f.scouts.length).slice(0, room * SCOUTS.places);
+    return [...this.getPicks(), ...[...near, ...found].map((f) => f.person)].filter((p) => p.starsSyncedAt < syncedBefore);
+  }
+
+  /** Whose own repos and followers to read: only those in the circle, as that is slower. */
+  peopleToAskAboutRepos(syncedBefore: number, size: Size, releases = false): PersonRecord[] {
+    return [...this.getPicks(), ...this.getCircle(size).map((f) => f.person)].filter(
+      (p) => (p.madeSyncedAt ?? 0) < syncedBefore || (releases && !p.hasReleases),
     );
   }
 
@@ -306,34 +334,49 @@ export class Store {
     await this.#db.save({ people: [...changed, updated] });
   }
 
-  async saveActivity(asked: string[], activity: Activity[], now: number, hasReleases = false) {
-    const found = new Map(activity.map((a) => [toKey(a.login), a]));
+  /** `null` for people GitHub no longer knows. They are marked too, so they aren't retried every time. */
+  async saveStars(answers: { login: string; stars: Stars | null }[], now: number) {
+    await this.#saveEvents(answers.map(({ login, stars }) => ({
+      login,
+      change: { starsSyncedAt: now },
+      // Replace the stretch of stars we just saw, so repos they have unstarred disappear.
+      keep: (e) => e.kind !== 'star' || !stars?.oldest || e.at < stars.oldest,
+      events: stars?.events ?? [],
+    })), now);
+  }
+
+  async saveMade(asked: string[], answers: Made[], now: number, hasReleases = false) {
+    const found = new Map(answers.map((a) => [toKey(a.login), a]));
+    await this.#saveEvents(asked.map((login) => {
+      const made = found.get(toKey(login));
+      const change: Partial<PersonRecord> = { madeSyncedAt: now };
+      if (hasReleases) change.hasReleases = true;
+      if (made) change.followers = made.followers;
+      return { login, change, keep: () => true, events: made?.events ?? [] };
+    }), now);
+  }
+
+  async #saveEvents(
+    changes: { login: string; change: Partial<PersonRecord>; keep: (e: PersonRecord['events'][number]) => boolean; events: RepoEvent[] }[],
+    now: number,
+  ) {
     const oldest = new Date(now - KEEP_DAYS * DAY).toISOString();
+    const mine = new Set(this.#meta.myStars?.ids);
     const people: PersonRecord[] = [];
     const repos = new Map<string, Repo>();
 
-    for (const login of asked) {
+    for (const { login, change, keep, events: news } of changes) {
       const person = this.#people.get(toKey(login));
       if (!person) continue;
-      // Marked as checked even if GitHub had nothing, so they aren't retried every time.
-      const updated: PersonRecord = { ...person, activitySyncedAt: now, hasReleases: hasReleases || person.hasReleases };
-      const news = found.get(person.key);
-      if (news) {
-        const id = (e: { kind: string; repoId: string }) => `${e.kind} ${e.repoId}`;
-        const events = new Map(
-          person.events
-            // Replace the stretch of stars we just saw, so repos they have unstarred disappear.
-            .filter((e) => e.kind !== 'star' || !news.oldestStarSeen || e.at < news.oldestStarSeen)
-            .map((e) => [id(e), e]),
-        );
-        for (const { kind, at, detail, repo } of news.events) {
-          if (at < oldest) continue;
-          events.set(id({ kind, repoId: repo.id }), { kind, at, detail, repoId: repo.id });
-          repos.set(repo.id, repo);
-        }
-        updated.followers = news.followers ?? person.followers;
-        updated.events = [...events.values()].filter((e) => e.at >= oldest);
+      const id = (e: { kind: string; repoId: string }) => `${e.kind} ${e.repoId}`;
+      const events = new Map(person.events.filter(keep).map((e) => [id(e), e]));
+      for (const { kind, at, detail, repo } of news) {
+        if (at < oldest) continue;
+        events.set(id({ kind, repoId: repo.id }), { kind, at, detail, repoId: repo.id });
+        // Keep what this answer didn't include, like the picture.
+        repos.set(repo.id, { ...this.#repos.get(repo.id), ...repos.get(repo.id), ...repo, starredByMe: mine.has(repo.id) });
       }
+      const updated = { ...person, ...change, events: [...events.values()].filter((e) => e.at >= oldest) };
       this.#people.set(person.key, updated);
       people.push(updated);
     }
@@ -341,6 +384,20 @@ export class Store {
     for (const [id, repo] of repos) this.#repos.set(id, repo);
     this.#friends = null;
     await this.#db.save({ people, repos: [...repos.values()] });
+  }
+
+  /** The REST API doesn't say what picture a repo has, so those are asked for when needed. */
+  needsPicture(id: string) {
+    return this.#repos.get(id)?.pictureUrl === undefined;
+  }
+
+  async savePictures(pictures: Pictures[]) {
+    const repos = pictures.flatMap(({ id, pictureUrl }) => {
+      const repo = this.#repos.get(id);
+      return repo ? [{ ...repo, pictureUrl }] : [];
+    });
+    for (const repo of repos) this.#repos.set(repo.id, repo);
+    await this.#db.save({ repos });
   }
 
   /** Forgets people who are no longer in reach, and repos nobody points to. */
@@ -382,7 +439,7 @@ export class Store {
       for (const { kind, at, detail, repoId } of person.events) {
         if (at < options.since) continue;
         const repo = this.#repos.get(repoId);
-        if (repo) signals.push({ kind, at, detail, person, isPick, isFar, weight, via, repo });
+        if (repo) signals.push({ kind, at, detail, person, interests: this.#interests.get(person.key), isPick, isFar, weight, via, repo });
       }
     }
     return signals;

@@ -1,8 +1,13 @@
 // Everything that talks to GitHub, straight from the visitor's browser.
-// One endpoint (GraphQL), four queries.
+//
+// It uses both of GitHub's APIs. What someone starred comes from the REST API, which answers
+// quickly, one person at a time. The rest comes from GraphQL, which can ask about many people or
+// repos at once, but takes GitHub over a second per person when it includes their stars.
 
-const ENDPOINT = 'https://api.github.com/graphql';
-const RESERVE_POINTS = 200; // stop before the hourly budget is completely gone
+import { LANGUAGE_COLORS } from './languages.ts';
+
+const API = 'https://api.github.com';
+const RESERVE = 200; // stop before the hourly allowance is completely gone
 
 export interface Person {
   login: string;
@@ -37,12 +42,24 @@ export interface RepoEvent {
   repo: Repo;
 }
 
-export interface Activity {
+/** The latest stars of one person. */
+export interface Stars {
   login: string;
-  followers?: number;
   events: RepoEvent[];
-  oldestStarSeen: string | null;
-  starsSeen: number;
+  oldest: string | null; // when the last one in here was starred
+  count: number;
+}
+
+/** What one person made, and how many follow them. */
+export interface Made {
+  login: string;
+  followers: number;
+  events: RepoEvent[];
+}
+
+export interface Pictures {
+  id: string;
+  pictureUrl: string | null;
 }
 
 /** An error whose message is written for the person using the app. */
@@ -64,99 +81,183 @@ interface GraphQLResponse {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /*
-  Pace. GitHub allows many requests at once, but no more than 60 seconds of its computing time
-  per minute, and suggests using response times to estimate that. So requests go out side by
-  side until the last minute adds up to nearly that much, and then they wait their turn.
+  Pace. GitHub allows 5,000 requests an hour to each API, and also limits every minute:
+  - REST: 900 requests. A browser sends two for each one here, since it asks for permission
+    first, so one every 0.14 seconds stays just below.
+  - GraphQL: 60 seconds of computing time, which it suggests estimating from response times.
 */
-const SECONDS_PER_MINUTE = 50;
+let restGap = 140;
+const GRAPHQL_SECONDS_PER_MINUTE = 50;
+
+type Api = 'rest' | 'graphql';
+let gap = restGap;
+let nextRest = 0;
 let recent: { at: number; seconds: number }[] = [];
 let inFlight = 0;
 let pausedUntil = 0; // GitHub asked everyone to wait
+let spent: Record<Api, { remaining: number; resetAt: number }>;
+const nothingSpent = () => ({ rest: { remaining: Infinity, resetAt: 0 }, graphql: { remaining: Infinity, resetAt: 0 } });
+spent = nothingSpent();
 
-async function waitForTurn() {
+async function waitForTurn(api: Api) {
+  if (api === 'rest') {
+    const turn = Math.max(Date.now(), nextRest);
+    nextRest = turn + gap;
+    if (turn > Date.now()) await sleep(turn - Date.now());
+    while (Date.now() < pausedUntil) await sleep(pausedUntil - Date.now());
+    return;
+  }
   for (;;) {
     const now = Date.now();
     recent = recent.filter((r) => now - r.at < 60_000);
     const average = recent.length ? recent.reduce((sum, r) => sum + r.seconds, 0) / recent.length : 1;
     const busy = recent.reduce((sum, r) => sum + r.seconds, 0) + inFlight * average;
-    if (now >= pausedUntil && (busy < SECONDS_PER_MINUTE || !inFlight)) return;
+    if (now >= pausedUntil && (busy < GRAPHQL_SECONDS_PER_MINUTE || !inFlight)) return;
     await sleep(Math.max(200, Math.min(2000, pausedUntil - now)));
   }
 }
 
 export interface Usage {
-  points: number; // of the hourly allowance
+  requests: number; // to the REST API, which is where nearly all of them go
   limit: number;
   remaining: number;
+  /** How the requests went, to find out what is slow. */
+  timing: Record<string, { count: number; seconds: number; slowest: number; failed: number }>;
 }
-let usage: Usage = { points: 0, limit: 0, remaining: 0 };
+const nothingUsed = (): Usage => ({ requests: 0, limit: 5000, remaining: 5000, timing: {} });
+let usage = nothingUsed();
 
 /** What was used since the last time this was called. */
 export function takeUsage(): Usage {
   const taken = usage;
-  usage = { ...usage, points: 0 };
+  usage = { ...taken, requests: 0, timing: {} };
   return taken;
 }
 
-let token = '';
-let onWait: (isWaiting: boolean) => void = () => {};
+function note(what: string, seconds: number, failed: boolean) {
+  const t = (usage.timing[what] ??= { count: 0, seconds: 0, slowest: 0, failed: 0 });
+  t.count++;
+  t.seconds = Math.round((t.seconds + seconds) * 100) / 100;
+  t.slowest = Math.max(t.slowest, Math.round(seconds * 100) / 100);
+  if (failed) t.failed++;
+}
 
-/** Calls back when GitHub asks for a pause, and again when it is over. */
+let token = '';
+let onWait: (seconds: number) => void = () => {};
+
+/** Calls back with how long GitHub asks to pause, and with 0 when that is over. */
 export function setWaitListener(listener: typeof onWait) {
   onWait = listener;
 }
 
 export function setToken(value: string) {
   token = value.trim();
+  spent = nothingSpent(); // someone else may have signed in
+  gap = restGap;
 }
 
-async function request(query: string, variables: Record<string, unknown>, tries = 2, attempt = 1): Promise<any> {
-  await waitForTurn();
-  const started = Date.now();
-  inFlight++;
-  let response: Response;
-  try {
-    response = await fetch(ENDPOINT, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(15_000), // GitHub itself gives up after about 10 seconds
-    });
-  } catch {
-    if (attempt < tries) {
+/** Milliseconds between REST requests. Only tests, which don't ask the real GitHub, change it. */
+export function setPace(ms: number) {
+  restGap = gap = ms;
+}
+
+const timeOf = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const usedUp = (resetAt: number) =>
+  new GitHubError('rate', `Paused: the hourly GitHub limit is nearly used up. It resets at ${timeOf(resetAt)}.`, resetAt);
+
+interface Call {
+  what: string; // for the timing
+  api: Api;
+  url: string;
+  init?: RequestInit;
+  tries?: number;
+}
+
+/** Sends one request when it is its turn, and deals with everything that isn't an answer. */
+async function send({ what, api, url, init = {}, tries = 2 }: Call): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    // Checked before asking, so nothing that was already paid for is lost.
+    const { remaining, resetAt } = spent[api];
+    if (remaining < RESERVE && Date.now() < resetAt) throw usedUp(resetAt);
+
+    await waitForTurn(api);
+    const started = Date.now();
+    if (api === 'graphql') inFlight++;
+    let response: Response | null = null;
+    try {
+      response = await fetch(url, {
+        ...init,
+        headers: { ...init.headers, authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(15_000), // GitHub itself gives up after about 10 seconds
+      });
+    } catch {
+      // Dealt with below.
+    }
+    const seconds = (Date.now() - started) / 1000;
+    note(what, seconds, !response?.ok);
+    if (api === 'graphql') {
+      inFlight--;
+      recent.push({ at: Date.now(), seconds });
+    }
+
+    if (!response) {
+      if (attempt >= tries) throw new GitHubError('network', 'Could not reach GitHub. Check your connection and try again.');
       await sleep(1000);
-      return request(query, variables, tries, attempt + 1);
+      continue;
     }
-    throw new GitHubError('network', 'Could not reach GitHub. Check your connection and try again.');
-  } finally {
-    inFlight--;
-    recent.push({ at: Date.now(), seconds: (Date.now() - started) / 1000 });
-  }
 
-  if (response.status === 401) {
-    throw new GitHubError('auth', 'GitHub no longer accepts this sign-in. Sign in again.');
-  }
+    const left = response.headers.get('x-ratelimit-remaining');
+    const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
+    if (left !== null && reset) spent[api] = { remaining: Number(left), resetAt: reset };
+    if (api === 'rest') {
+      usage.requests++;
+      if (left !== null) usage.remaining = Number(left);
+      usage.limit = Number(response.headers.get('x-ratelimit-limit')) || usage.limit;
+    }
 
-  if (response.status === 403 || response.status === 429) {
-    const wait = Number(response.headers.get('retry-after') ?? 60);
-    if (wait <= 120 && attempt < 3) {
+    if (response.status === 401) throw new GitHubError('auth', 'GitHub no longer accepts this sign-in. Sign in again.');
+
+    if (response.status === 403 || response.status === 429) {
+      if (left === '0' && reset) throw usedUp(reset);
+      const wait = Number(response.headers.get('retry-after') ?? 60);
+      if (wait > 120 || attempt >= 3) {
+        throw new GitHubError('rate', 'GitHub is limiting requests right now. Try again in a while.', Date.now() + 30 * 60_000);
+      }
+      gap = Math.min(1000, gap * 1.5); // it was too fast, so take it slower from here
       pausedUntil = Math.max(pausedUntil, Date.now() + wait * 1000);
-      onWait(true);
+      onWait((pausedUntil - Date.now()) / 1000);
       await sleep(pausedUntil - Date.now());
-      onWait(false);
-      return request(query, variables, tries, attempt + 1);
+      onWait(0);
+      continue;
     }
-    throw new GitHubError('rate', 'GitHub is limiting requests right now. Try again in a while.', Date.now() + 30 * 60_000);
+    return response;
   }
+}
+
+/** Asks the REST API. Null when it isn't there, like someone who left GitHub. */
+async function get(what: string, path: string): Promise<any> {
+  for (let attempt = 1; ; attempt++) {
+    const response = await send({ what, api: 'rest', url: API + path, init: { headers: { accept: 'application/vnd.github.star+json' } } });
+    if (response.ok) return response.json();
+    if (response.status === 404 || response.status === 451) return null;
+    if (response.status >= 500 && attempt < 2) continue;
+    if (response.status >= 500) throw new GitHubError('too-big', 'GitHub could not answer this request.');
+    throw new GitHubError('other', `GitHub answered with status ${response.status}.`);
+  }
+}
+
+/** Asks the GraphQL API. */
+async function request(what: string, query: string, variables: Record<string, unknown> = {}, tries = 2): Promise<any> {
+  const response = await send({
+    what,
+    api: 'graphql',
+    url: `${API}/graphql`,
+    init: { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables }) },
+    tries,
+  });
 
   // GitHub answers a query that took too long with one of these.
-  if (response.status === 502 || response.status === 504) {
-    throw new GitHubError('too-big', 'GitHub timed out on this request.');
-  }
-
+  if (response.status === 502 || response.status === 504) throw new GitHubError('too-big', 'GitHub timed out on this request.');
   if (!response.ok) throw new GitHubError('other', `GitHub answered with status ${response.status}.`);
 
   const body = (await response.json()) as GraphQLResponse;
@@ -169,24 +270,17 @@ async function request(query: string, variables: Record<string, unknown>, tries 
   }
   // Unknown or blocked users come back as null plus an error, which callers handle.
   if (!body.data) throw new GitHubError('other', errors[0]?.message ?? 'GitHub sent an empty answer.');
-
   const rate = body.data.rateLimit;
-  if (rate) usage = { points: usage.points + rate.cost, limit: rate.limit, remaining: rate.remaining };
+  if (rate) spent.graphql = { remaining: rate.remaining, resetAt: Date.parse(rate.resetAt) };
   return body.data;
 }
 
-/** Call after storing a result, so nothing already paid for is lost. */
-function checkBudget(rateLimit: { remaining: number; resetAt: string } | null | undefined) {
-  if (rateLimit && rateLimit.remaining < RESERVE_POINTS) {
-    const time = new Date(rateLimit.resetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    throw new GitHubError('rate', `Paused: the hourly GitHub limit is nearly used up. It resets at ${time}.`, Date.parse(rateLimit.resetAt));
-  }
-}
-
+const RATE = 'rateLimit { remaining resetAt }';
 const PERSON = 'login name avatarUrl(size: 80)';
 
 export async function lookUpPerson(login: string): Promise<(Person & { following: number }) | null> {
   const data = await request(
+    'person',
     `query ($login: String!) { user(login: $login) { ${PERSON} following { totalCount } } }`,
     { login },
   );
@@ -208,77 +302,74 @@ export async function getFollowing(
   let total = 0;
   const fields = `{ following(first: 100, after: $after) {
     totalCount pageInfo { hasNextPage endCursor } nodes { ${PERSON} }
-  } } rateLimit { cost limit remaining resetAt }`;
+  } } ${RATE}`;
 
   while (people.length < max) {
     const data: any = login
-      ? await request(`query ($login: String!, $after: String) { owner: user(login: $login) ${fields} }`, { login, after })
-      : await request(`query ($after: String) { owner: viewer ${fields} }`, { after });
+      ? await request('following', `query ($login: String!, $after: String) { owner: user(login: $login) ${fields} }`, { login, after })
+      : await request('following', `query ($after: String) { owner: viewer ${fields} }`, { after });
 
     if (!data.owner) return null;
     const page = data.owner.following;
     total = page.totalCount;
     people.push(...page.nodes.filter(Boolean));
     if (!page.pageInfo.hasNextPage) break;
-    checkBudget(data.rateLimit);
     after = page.pageInfo.endCursor;
   }
 
   return { total, people: people.slice(0, max) };
 }
 
-/** The latest repos you starred yourself, which say most about your taste. */
-export async function getMyStars(): Promise<string[]> {
-  const data = await askForMyStars().catch((error) => {
-    if (isTooSlow(error)) return null; // nice to have, not worth stopping for
-    throw error;
-  });
-  return (data?.viewer.starredRepositories.nodes ?? []).filter(Boolean).map((node: { id: string }) => node.id);
+const MAX_TOPICS = 6;
+
+/** From the REST API, which doesn't say whether you starred it or what picture it has. */
+function toRepo(node: any): Repo {
+  return {
+    id: node.node_id,
+    name: node.full_name,
+    description: node.description,
+    stars: node.stargazers_count,
+    language: node.language,
+    languageColor: LANGUAGE_COLORS[node.language] ?? null,
+    topics: (node.topics ?? []).slice(0, MAX_TOPICS),
+    createdAt: node.created_at,
+    starredByMe: false,
+    websiteUrl: node.homepage || null,
+    pushedAt: node.pushed_at,
+    isArchived: node.archived,
+  };
 }
 
-const askForMyStars = () =>
-  request(
-    `{ viewer { starredRepositories(first: 100, orderBy: { field: STARRED_AT, direction: DESC }) { nodes { id } } } }`,
-    {},
-  );
-
-const REPO_FIELDS = `id nameWithOwner description stargazerCount createdAt isPrivate viewerHasStarred
-  primaryLanguage { name color }
-  homepageUrl pushedAt isArchived usesCustomOpenGraphImage openGraphImageUrl`;
-
-/** How much to ask about each person. Less is faster, so ask for no more than is of use. */
-export interface Ask {
-  stars: number;
-  created: number;
-  releases: number;
-  topics: number;
-  followers?: boolean; // how many they have, which hardly changes
+/** What someone starred lately, newest first. Null if GitHub no longer knows them. */
+export async function getStars(login: string, count: number): Promise<Stars | null> {
+  const list: { starred_at: string; repo: any }[] | null = await get('stars', `/users/${encodeURIComponent(login)}/starred?per_page=${count}`);
+  if (!list) return null;
+  const own = `${login.toLowerCase()}/`;
+  const events = list
+    // A token with wide access could see private repos. They never enter the feed.
+    .filter(({ repo }) => repo && !repo.private && !repo.full_name.toLowerCase().startsWith(own))
+    .map(({ starred_at, repo }): RepoEvent => ({ kind: 'star', at: starred_at, detail: null, repo: toRepo(repo) }));
+  return { login, events, oldest: list.at(-1)?.starred_at ?? null, count: list.length };
 }
 
-export const ASK = {
-  pick: { stars: 30, created: 5, releases: 0, topics: 6, followers: true },
-  friend: { stars: 20, created: 3, releases: 0, topics: 6, followers: true },
-  /** For people read before, where only the last few things can be new. */
-  update: { stars: 6, created: 2, releases: 0, topics: 6 },
-  /** For people GitHub is too slow to answer everything about. */
-  light: { stars: 10, created: 0, releases: 0, topics: 0 },
-} satisfies Record<string, Ask>;
-
-const repoFragment = ({ topics }: Ask) => `fragment repo on Repository { ${REPO_FIELDS}
-  ${topics ? `repositoryTopics(first: ${topics}) { nodes { topic { name } } }` : ''} }`;
-
-const userFields = ({ stars, created, releases, followers }: Ask) => `
-  ${followers ? 'followers { totalCount }' : ''}
-  starredRepositories(first: ${stars}, orderBy: { field: STARRED_AT, direction: DESC }) {
-    edges { starredAt node { ...repo } }
+/** The repos you starred yourself, newest first. */
+export async function getMyStars(max = 1000): Promise<string[]> {
+  const ids: string[] = [];
+  for (let page = 1; ids.length < max; page++) {
+    const list: { repo: any }[] = (await get('my stars', `/user/starred?per_page=100&page=${page}`)) ?? [];
+    ids.push(...list.filter(({ repo }) => repo && !repo.private).map(({ repo }) => repo.node_id));
+    if (list.length < 100) break;
   }
-  ${created ? `created: repositories(first: ${created}, ${OWN}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...repo } }` : ''}
-  ${releases ? `active: repositories(first: ${releases}, ${OWN}, orderBy: { field: PUSHED_AT, direction: DESC }) {
-    nodes { ...repo latestRelease { tagName publishedAt } } }` : ''}`;
-const OWN = 'ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false';
+  return ids;
+}
 
-function toRepo(node: any): Repo | null {
-  // A token with wide access could see private repos. They never enter the feed.
+const REPO = `fragment repo on Repository { id nameWithOwner description stargazerCount createdAt isPrivate
+  primaryLanguage { name color } homepageUrl pushedAt isArchived usesCustomOpenGraphImage openGraphImageUrl
+  repositoryTopics(first: ${MAX_TOPICS}) { nodes { topic { name } } } }`;
+
+const pictureOf = (node: any): string | null => (node.usesCustomOpenGraphImage ? node.openGraphImageUrl : null);
+
+function toMadeRepo(node: any): Repo | null {
   if (!node || node.isPrivate) return null;
   return {
     id: node.id,
@@ -289,57 +380,44 @@ function toRepo(node: any): Repo | null {
     languageColor: node.primaryLanguage?.color ?? null,
     topics: (node.repositoryTopics?.nodes ?? []).filter(Boolean).map((t: any) => t.topic.name),
     createdAt: node.createdAt,
-    starredByMe: node.viewerHasStarred,
-    pictureUrl: node.usesCustomOpenGraphImage ? node.openGraphImageUrl : null,
+    starredByMe: false,
+    pictureUrl: pictureOf(node),
     websiteUrl: node.homepageUrl || null,
     pushedAt: node.pushedAt,
     isArchived: node.isArchived,
   };
 }
 
-function toActivity(login: string, user: any): Activity {
-  const events: RepoEvent[] = [];
-  let oldestStarSeen: string | null = null;
+const OWN = 'ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false';
 
-  for (const edge of user.starredRepositories?.edges ?? []) {
-    if (!edge) continue;
-    if (!oldestStarSeen || edge.starredAt < oldestStarSeen) oldestStarSeen = edge.starredAt;
-    const repo = toRepo(edge.node);
-    const isOwn = repo?.name.toLowerCase().startsWith(`${login.toLowerCase()}/`);
-    if (repo && !isOwn) events.push({ kind: 'star', at: edge.starredAt, detail: null, repo });
-  }
-
-  for (const node of user.created?.nodes ?? []) {
-    const repo = toRepo(node);
-    if (repo) events.push({ kind: 'created', at: repo.createdAt, detail: null, repo });
-  }
-
-  for (const node of user.active?.nodes ?? []) {
-    const repo = toRepo(node);
-    const release = node?.latestRelease;
-    if (repo && release?.publishedAt) {
-      events.push({ kind: 'release', at: release.publishedAt, detail: release.tagName, repo });
-    }
-  }
-
-  return { login, followers: user.followers?.totalCount, events, oldestStarSeen, starsSeen: user.starredRepositories?.edges?.length ?? 0 };
-}
-
-interface ActivityResult {
-  activity: Activity[];
-  checkBudget: () => void;
-}
-
-async function askForActivity(logins: string[], ask: Ask): Promise<ActivityResult> {
-  const params = logins.map((_, i) => `$l${i}: String!`).join(', ');
-  const users = logins.map((_, i) => `u${i}: user(login: $l${i}) { ${userFields(ask)} }`).join('\n');
+async function askWhatTheyMade(logins: string[], releases: boolean): Promise<Made[]> {
+  const fields = `followers { totalCount }
+    created: repositories(first: 3, ${OWN}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...repo } }
+    ${releases ? `active: repositories(first: 3, ${OWN}, orderBy: { field: PUSHED_AT, direction: DESC }) {
+      nodes { ...repo latestRelease { tagName publishedAt } } }` : ''}`;
   const data = await request(
-    `query (${params}) { ${users} rateLimit { cost limit remaining resetAt } } ${repoFragment(ask)}`,
+    'made',
+    `query (${logins.map((_, i) => `$l${i}: String!`).join(', ')}) {
+      ${logins.map((_, i) => `u${i}: user(login: $l${i}) { ${fields} }`).join('\n')} ${RATE} } ${REPO}`,
     Object.fromEntries(logins.map((login, i) => [`l${i}`, login])),
     1, // retrying the same heavy request rarely helps, asking for less does
   );
-  const activity = logins.flatMap((login, i) => (data[`u${i}`] ? [toActivity(login, data[`u${i}`])] : []));
-  return { activity, checkBudget: () => checkBudget(data.rateLimit) };
+
+  return logins.flatMap((login, i) => {
+    const user = data[`u${i}`];
+    if (!user) return [];
+    const events: RepoEvent[] = [];
+    for (const node of user.created.nodes) {
+      const repo = toMadeRepo(node);
+      if (repo) events.push({ kind: 'created', at: repo.createdAt, detail: null, repo });
+    }
+    for (const node of user.active?.nodes ?? []) {
+      const repo = toMadeRepo(node);
+      const release = node?.latestRelease;
+      if (repo && release?.publishedAt) events.push({ kind: 'release', at: release.publishedAt, detail: release.tagName, repo });
+    }
+    return [{ login, followers: user.followers.totalCount, events }];
+  });
 }
 
 /** A browser can show a GitHub timeout as a lost connection, so both count. */
@@ -347,30 +425,31 @@ const isTooSlow = (error: unknown) =>
   error instanceof GitHubError && (error.kind === 'too-big' || error.kind === 'network');
 
 /**
- * Recent stars, new repos and releases for a group of people in one request.
- * If that is too much for GitHub, it asks for half the people at a time, then for less about
- * each person. People GitHub no longer knows, or can't answer for, are left out.
+ * New repos, releases and followers for a group of people in one request. If that is too much
+ * for GitHub, it asks for half the people at a time. People it can't answer for are left out.
  */
-export async function getActivity(logins: string[], ask: Ask): Promise<ActivityResult> {
+export async function getMade(logins: string[], releases = false): Promise<Made[]> {
   try {
-    return await askForActivity(logins, ask);
+    return await askWhatTheyMade(logins, releases);
   } catch (error) {
     if (!isTooSlow(error)) throw error;
   }
-
   if (logins.length > 1) {
     const middle = Math.ceil(logins.length / 2);
-    const first = await getActivity(logins.slice(0, middle), ask);
-    const second = await getActivity(logins.slice(middle), ask);
-    return { activity: [...first.activity, ...second.activity], checkBudget: second.checkBudget };
-  }
-
-  try {
-    return await askForActivity(logins, ASK.light);
-  } catch (error) {
-    if (!isTooSlow(error)) throw error;
+    return [...(await getMade(logins.slice(0, middle), releases)), ...(await getMade(logins.slice(middle), releases))];
   }
   // Is it this person, or the connection? This tiny request fails if it is the connection.
-  await request('{ viewer { login } }', {});
-  return { activity: [], checkBudget: () => {} };
+  await request('check', '{ viewer { login } }');
+  return [];
+}
+
+/** The pictures owners chose for their repos. Nice to have, so a slow answer counts as none. */
+export async function getPictures(ids: string[]): Promise<Pictures[]> {
+  const data = await request(
+    'pictures',
+    `query ($ids: [ID!]!) { nodes(ids: $ids) { ... on Repository { id usesCustomOpenGraphImage openGraphImageUrl } } ${RATE} }`,
+    { ids },
+    1,
+  );
+  return data.nodes.flatMap((node: any, i: number) => ({ id: ids[i], pictureUrl: node?.id ? pictureOf(node) : null }));
 }

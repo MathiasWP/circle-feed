@@ -153,6 +153,7 @@ h1 a { text-decoration: none; }
 
 #progress { position: absolute; inset: auto 0 0; height: 1px; background: var(--ink); opacity: 0; scale: 0 1; transform-origin: left; transition: scale .5s var(--ease), opacity .3s .4s; }
 #progress.on { opacity: 1; transition: scale .5s var(--ease); }
+#progress.on.quiet { opacity: .45; }
 #sync.busy { color: var(--muted); }
 #sync.busy svg { animation: spin 1s linear infinite; }
 

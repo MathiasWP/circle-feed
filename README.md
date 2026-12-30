@@ -48,15 +48,17 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 **What it reads.** The latest 30 stars of each pick and 20 of everyone else, their newest repos, and releases if you turn those on. Someone read before is only asked for their latest few things. Results are kept for a year, so the feed's history grows over time.
 
-**How it stays fast.** Up to six requests run side by side, each about several people. GitHub allows 60 seconds of its computing time per minute, so the app adds up response times and slows down before it gets there. The circle list shows how long the last update took and how much of GitHub's free hourly allowance it used.
+**How it stays fast.** What people starred comes from GitHub's REST API, one quick request per person, about seven a second. That stays just below its limit of 900 a minute, since a browser sends two for each. New repos, followers, pictures and who follows whom come from the GraphQL API, which can ask about many at once but gets 60 seconds of GitHub's computing time per minute. While it updates, the top of the page shows about how long is left. The circle list shows how long the last update took and how much of the free hourly allowance it used.
 
 **When it updates.** When you save your picks or press Update. It also catches up quietly when you open the page: picks after an hour, everyone else after 12. Only people who could be in your circle are checked. The page has to stay open meanwhile, and it carries on where it left off if it was cut short.
 
 **Your circle.** Everyone your picks follow is a candidate, and the most valuable 25, 75 or 200 of them make it in. Someone ranks higher when more of your picks follow them (a pick who follows few people counts more), when they star the same repos as you and your picks (shared small repos count more than famous ones), and when they star regularly without starring everything. Having some followers helps, being famous doesn't. The 30 best of them also act as scouts: someone at least 3 of them follow becomes a candidate too, even if none of your picks follows them. The app reads twice as many people as fit, then keeps the best half. Tap the faces to see who is in and why, to turn someone into a pick, or to hide them. The numbers are in `src/circle.ts`.
 
+**Variety.** People who star the same repos, owners and topics are seen as one crowd. The more of a crowd is in your circle, the harder it gets for the next one to join. When a crowd stars the same repo, each further person adds a little less, and in the feed, repos found by the same crowd, or with the same owner, topic or language, make room for others. It works this out from the stars alone, without a list of crowds. The numbers are in `src/variety.ts`.
+
 **Where repos come from.** Each repo shows which of your picks led to it through people around them. Tap a pick's name to see only what they bring in.
 
-**How it ranks.** A repo scores higher when more people starred it, when those people are closer to you, and when it happened recently. Repos that are already famous are pushed down. Making a repo only counts for much once others have starred it, and each further repo from the same person counts a little less, so nobody fills the top alone. All the numbers are in `WEIGHTS` at the top of `src/feed.ts`.
+**How it ranks.** A repo scores higher when more people starred it, when those people are closer to you, and when it happened recently. Repos that are already famous are pushed down. Making a repo only counts for much once others have starred it. All the numbers are in `WEIGHTS` at the top of `src/feed.ts`.
 
 **Limits.** It reads up to 1,000 follows per pick. If GitHub's hourly limit is close, it pauses and tells you when the limit resets.
 
@@ -70,6 +72,7 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 | --- | --- |
 | `src/app.ts` | The page |
 | `src/circle.ts` | Who belongs in your circle |
+| `src/variety.ts` | Which people are one crowd, and how to mix them |
 | `src/github.ts` | Queries to GitHub |
 | `src/sync.ts` | Decides who to check, and when |
 | `src/store.ts`, `src/db.ts` | What the app knows, saved in the browser |

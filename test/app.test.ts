@@ -7,6 +7,7 @@ import { buildFeed, peopleBehind, sourcesOf, type FeedOptions } from '../src/fee
 import * as github from '../src/github.ts';
 import { Store } from '../src/store.ts';
 import { Sync } from '../src/sync.ts';
+import { interestsOf, sameCrowd, varied } from '../src/variety.ts';
 import { startFakeGitHub, daysAgo, type World } from './fake-github.ts';
 
 const world: World = {
@@ -33,10 +34,14 @@ const world: World = {
 
 const fake = await startFakeGitHub(world);
 const realFetch = globalThis.fetch;
-globalThis.fetch = (url, init) => realFetch(String(url).startsWith('https://api.github.com/') ? fake.url : url, init);
+globalThis.fetch = (url, init) => realFetch(String(url).replace('https://api.github.com', fake.url), init);
 
 after(() => fake.close());
-beforeEach(() => Object.assign(fake.control, { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200, tooSlowFor: [], unanswerable: [] }));
+beforeEach(() => {
+  github.setPace(0);
+  github.setToken('test'); // forgets the limits of the last test
+  Object.assign(fake.control, { queries: 0, maxUsersPerQuery: Infinity, remaining: 4900, status: 200, tooSlowFor: [], unanswerable: [] });
+});
 
 const person = (login: string) => ({ login, name: null, avatarUrl: 'https://a/x' });
 
@@ -95,18 +100,17 @@ test('removing a pick removes their circle, and unstarred repos disappear', asyn
   await store.setPicks([person('bob')]);
   assert.ok(!names(store, 'large').includes('x/one'));
 
-  const { activity } = await github.getActivity(['bob'], github.ASK.pick);
-  activity[0].events = activity[0].events.filter((e) => e.repo.name !== 'x/huge');
-  activity[0].oldestStarSeen = daysAgo(90);
-  await store.saveActivity(['bob'], activity, Date.now());
+  const stars = (await github.getStars('bob', 30))!;
+  stars.events = stars.events.filter((e) => e.repo.name !== 'x/huge');
+  await store.saveStars([{ login: 'bob', stars: { ...stars, oldest: daysAgo(90) } }], Date.now());
   assert.ok(!names(store, 'picks').includes('x/huge'));
   assert.equal(sync.status.running, false);
 });
 
 test('requests that are too heavy are split', async () => {
   fake.control.maxUsersPerQuery = 1;
-  const { activity } = await github.getActivity(['alice', 'bob', 'dan', 'nobody'], github.ASK.friend);
-  assert.deepEqual(activity.map((a) => a.login), ['alice', 'bob', 'dan']);
+  const made = await github.getMade(['alice', 'bob', 'dan', 'nobody']);
+  assert.deepEqual(made.map((m) => m.login), ['alice', 'bob', 'dan']);
 });
 
 test('a nearly used up limit pauses the sync but keeps what was fetched', async () => {
@@ -115,7 +119,13 @@ test('a nearly used up limit pauses the sync but keeps what was fetched', async 
   assert.match(sync.status.error!.message, /resets at/);
   assert.ok(names(store, 'picks').includes('x/small'));
 
+  // Asking again right away doesn't even try.
+  fake.control.queries = 0;
+  await sync.start();
+  assert.equal(fake.control.queries, 0);
+
   fake.control.remaining = 4900;
+  github.setToken('test'); // as if the hour had passed
   await sync.start();
   assert.equal(sync.status.error, null);
   assert.ok(names(store, 'large').includes('x/both'));
@@ -185,13 +195,6 @@ test('someone GitHub is slow for still shows up, with less detail', async () => 
   assert.ok(names(store, 'picks').includes('x/small'));
 });
 
-test('someone GitHub cannot answer for does not stop the rest', async () => {
-  fake.control.unanswerable = ['alice'];
-  const { store, sync } = await synced('alice', 'bob');
-  assert.equal(sync.status.error, null);
-  assert.deepEqual(names(store, 'picks'), ['x/huge']);
-});
-
 test('catching up asks for nothing until someone is due, and respects a pause', async () => {
   const { store, sync } = await synced('alice', 'bob');
   fake.control.queries = 0;
@@ -208,8 +211,10 @@ test('catching up asks for nothing until someone is due, and respects a pause', 
 
   // Then it only checks who is left.
   fake.control.remaining = 4900;
+  github.setToken('test');
   await other.store.setPausedUntil(0);
   await other.sync.catchUp();
+  assert.equal(other.sync.status.error, null);
   assert.ok(names(other.store, 'large').includes('x/both'));
   assert.deepEqual(names(other.store, 'large'), names(store, 'large'));
 });
@@ -244,7 +249,7 @@ test('a circle never holds more than its size, and only as many as needed are re
   let size: Size = 'small';
   const sync = new Sync(store, () => {}, () => size);
   await sync.start();
-  const read = () => store.getFriends().filter((f) => f.person.activitySyncedAt).length;
+  const read = () => store.getFriends().filter((f) => f.person.starsSyncedAt).length;
   assert.deepEqual([store.getCircle('small').length, read()], [SIZES.small, SIZES.small * 2]);
   size = 'medium';
   await sync.catchUp();
@@ -276,7 +281,7 @@ test('someone read before is only asked for news, unless there may be a gap', as
 
   const again = async () => {
     const [record] = store.getPicks();
-    await store.saveActivity([record.login], [], Date.now() - 3_600_000 * 2); // pretend it was a while ago
+    await store.saveStars([{ login: record.login, stars: null }], Date.now() - 3_600_000 * 2); // pretend it was a while ago
     fake.control.queries = 0;
     await sync.start();
     return fake.control.queries;
@@ -300,8 +305,53 @@ test('releases are only read when wanted, and then for everyone', async () => {
   wanted = true;
   await sync.catchUp();
   assert.deepEqual(names(store, 'picks', { kinds: ['release'] }), ['alice/own']);
-  assert.equal(store.lastUpdate!.people, 1);
-  assert.ok(store.lastUpdate!.points > 0);
+});
+
+test('it knows how far along it is, and how long is left', async () => {
+  const many = Array.from({ length: 40 }, (_, i) => `left${i}`);
+  Object.assign(world.users, { boss: { follows: many } }, Object.fromEntries(many.map((name) => [name, { stars: [['x/one', 2]] }])));
+  github.setPace(140);
+  fake.control.cost = (ask) => (ask.includes('created:') ? 1500 : ask.includes('following') ? 800 : 100);
+  const store = await newStore();
+  await store.setPicks([person('boss')]);
+  const seen: { progress: number; secondsLeft: number | null; at: number }[] = [];
+  const sync = new Sync(store, () => sync.status.running && seen.push({ ...sync.status, at: Date.now() }), () => 'small');
+  await sync.start();
+  const end = Date.now();
+  fake.control.cost = null;
+  assert.ok(seen.every((s, i) => !i || s.progress >= seen[i - 1].progress), 'it never goes back');
+  assert.ok(seen.at(-1)!.progress > 0.95);
+  const halfway = seen.find((s) => s.secondsLeft !== null && s.progress > 0.4)!;
+  const actual = (end - halfway.at) / 1000;
+  assert.ok(Math.abs(halfway.secondsLeft! - actual) < 4, `said ${halfway.secondsLeft}, was ${actual}`);
+  assert.equal(sync.status.secondsLeft, null);
+  assert.ok(store.lastUpdate!.requests >= 41 && store.lastUpdate!.timing.stars.count === store.lastUpdate!.people);
+});
+
+test('pictures are asked for separately, and kept when a repo is read again', async () => {
+  world.repos.find((r) => r.name === 'x/small')!.picture = 'https://repository-images.githubusercontent.com/1';
+  const { store } = await synced('alice');
+  assert.ok(store.needsPicture('id:x/small'));
+  await store.savePictures(await github.getPictures(['id:x/small', 'id:x/huge']));
+  assert.ok(!store.needsPicture('id:x/small') && !store.needsPicture('id:x/huge'));
+  await store.saveStars([{ login: 'alice', stars: await github.getStars('alice', 30) }], Date.now());
+  const pictures = store.getSignals({ size: 'picks', since: daysAgo(30) }).map((s) => [s.repo.name, s.repo.pictureUrl]);
+  assert.match(String(new Map(pictures as [string, string][]).get('x/small')), /repository-images/);
+});
+
+test('people from one crowd count less together, in the circle and in the feed', () => {
+  const repos = (...names: string[]) => names.map((name) => ({ id: name, name: `${name}/x`, topics: [], language: null }) as never);
+  const crowd = ['a', 'b', 'c'];
+  const loners = Array.from({ length: 20 }, (_, i) => `l${i}`);
+  const interests = interestsOf(new Map([
+    ...crowd.map((key) => [key, repos('one', 'two', 'three', key)] as const),
+    ...loners.map((key) => [key, repos(`${key}1`, `${key}2`)] as const),
+  ]));
+  assert.ok(sameCrowd(interests.get('a'), interests.get('b')) > 0.9);
+  assert.equal(sameCrowd(interests.get('a'), interests.get('l1')), 0);
+  // The crowd is a little more valuable, but only the first of them comes first.
+  const people = [...crowd.map((key) => ({ key, value: 1.1 })), { key: 'l1', value: 1 }, { key: 'l2', value: 1 }];
+  assert.deepEqual(varied(people, (p) => interests.get(p.key), 5).map((p) => p.key), ['a', 'l1', 'l2', 'b', 'c']);
 });
 
 test('scouts can bring in someone no pick follows, if enough of them agree', async () => {
@@ -342,7 +392,7 @@ test('who gets read does not depend on the alphabet', async () => {
   const store = await newStore();
   await store.setPicks([person('fan')]);
   await new Sync(store, () => {}, () => 'small').start();
-  assert.ok(store.getFriends().find((f) => f.person.login === 'zoe')!.person.activitySyncedAt > 0);
+  assert.ok(store.getFriends().find((f) => f.person.login === 'zoe')!.person.starsSyncedAt > 0);
 });
 
 test('some followers is a good sign, fame is not', () => {

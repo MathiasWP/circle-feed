@@ -3,7 +3,7 @@
 import { READ_FACTOR, SIZES, type Size } from './circle.ts';
 import { openDatabase } from './db.ts';
 import { buildFeed, peopleBehind, sourcesOf, type FeedItem, type FeedPerson } from './feed.ts';
-import { getFollowing, GitHubError, lookUpPerson, setToken, type EventKind, type Person, type Repo } from './github.ts';
+import { getFollowing, getPictures, GitHubError, lookUpPerson, setToken, type EventKind, type Person, type Repo } from './github.ts';
 import { finishSignIn, forgetToken, getToken, saveToken } from './session.ts';
 import { Store, type Friend } from './store.ts';
 import { Sync } from './sync.ts';
@@ -144,8 +144,15 @@ $('news').onclick = () => {
   $('feed').scrollIntoView({ block: 'start', behavior: isFar ? 'auto' : 'smooth' });
 };
 
+/** "40 sec left", in steps large enough that it doesn't flicker. */
+function timeLeft(seconds: number) {
+  if (seconds < 8) return 'Almost done';
+  if (seconds < 55) return `${Math.ceil(seconds / 10) * 10} sec left`;
+  return `${Math.ceil(seconds / 60 - 0.1)} min left`;
+}
+
 function showStatus() {
-  const { running, quiet, step, done, total, waiting, progress, checked } = sync.status;
+  const { running, quiet, waiting, progress, secondsLeft, checked } = sync.status;
   const isBusy = running && !quiet;
   const picks = store.getPicks();
   const button = $<HTMLButtonElement>('sync');
@@ -155,16 +162,21 @@ function showStatus() {
   $('people-link').replaceChildren(
     ...(picks.length ? [faces(picks.slice(0, 3)), String(picks.length)] : ['Choose people']),
   );
-  showProgress(isBusy ? progress : null);
+  showProgress(running ? progress : null);
+  $('progress').classList.toggle('quiet', quiet);
 
   if (waiting) setStatus('GitHub asked for a short break');
-  else if (running && quiet) setStatus('Catching up');
-  else if (running) setStatus(`${Math.round(progress * 100)}%`);
+  else if (running) setStatus(secondsLeft === null ? (quiet ? 'Catching up' : 'Updating') : timeLeft(secondsLeft));
   else if (sync.status.step && !checked) setStatus('Up to date');
   else setStatus(store.lastSync ? (age(store.lastSync) ? `Updated ${age(store.lastSync)!.short} ago` : 'Up to date') : '');
+  // Working out the circle takes a moment, so not for every person read.
+  const moment = running ? `${sync.status.step} ${quiet} ${waiting}` : '';
+  if (running && moment === lastMoment) return;
+  lastMoment = moment;
   showCircle();
   explainOrder();
 }
+let lastMoment = '';
 
 /** The line above the list: how it is sorted, or what is going on while it grows. */
 function explainOrder() {
@@ -283,7 +295,7 @@ function showFriends() {
   const last = store.lastUpdate;
   const count = (n: number) => n.toLocaleString('en');
   $('usage').textContent = last
-    ? `The last update read ${plural(last.people, 'person', 'people')} in ${plural(last.seconds, 'second')}. It used ${count(last.points)} of your ${count(last.limit)} free GitHub points for this hour, and ${count(last.remaining)} are left.`
+    ? `The last update read ${plural(last.people, 'person', 'people')} in ${plural(last.seconds, 'second')}. It used ${count(last.requests)} of the ${count(last.limit)} requests GitHub gives you for free every hour, and ${count(last.remaining)} are left.`
     : '';
   $('unhide').hidden = !store.hiddenCount;
   $('unhide').textContent = `Bring back ${store.hiddenCount} hidden`;
@@ -622,7 +634,37 @@ function showFeed() {
   filters.hidden = !store.getPicks().length;
 }
 
+// Asked for as repos are about to be shown, since most of a long feed never is.
+let isFetchingPictures = false;
+async function fetchPictures() {
+  if (isFetchingPictures || !isChecked('pictures')) return;
+  const soon = items.slice(0, shown + PAGE_SIZE).map((item) => item.repo.id);
+  const missing = soon.filter((id) => store.needsPicture(id)).slice(0, 80);
+  if (!missing.length) return;
+  isFetchingPictures = true;
+  try {
+    await store.savePictures(await getPictures(missing));
+    const latest = new Map(findFeed().items.map((item) => [item.repo.id, item]));
+    for (const id of missing) {
+      const old = rows.get(id)?.row;
+      const item = latest.get(id);
+      if (!old?.isConnected || !item?.repo.pictureUrl) continue;
+      items[items.findIndex((i) => i.repo.id === id)] = item;
+      const row = rowFor(item);
+      row.classList.remove('fresh');
+      old.replaceWith(row);
+    }
+  } catch {
+    return; // nice to have, so try again another time
+  } finally {
+    isFetchingPictures = false;
+  }
+  void fetchPictures();
+}
+
 function offerMore() {
+  if (!sync.status.running || sync.status.quiet) void fetchPictures();
+
   const more = $('more');
   more.hidden = shown >= items.length;
   // Look again, in case the end of the list is still on screen.

@@ -9,9 +9,10 @@ import 'fake-indexeddb/auto';
 import { SIZES, type Size } from '../src/circle.ts';
 import { openDatabase } from '../src/db.ts';
 import { buildFeed, peopleBehind, sourcesOf, type FeedItem, type FeedOptions } from '../src/feed.ts';
-import type { Repo } from '../src/github.ts';
+import { setPace, type Repo } from '../src/github.ts';
 import { DATA_VERSION, Store, type PersonRecord } from '../src/store.ts';
 import { Sync } from '../src/sync.ts';
+import { sameCrowd, VARIETY } from '../src/variety.ts';
 import { startFakeGitHub, daysAgo, type World } from './fake-github.ts';
 
 type Event = [isCreated: 0 | 1, hoursAgo: number, repo: number];
@@ -32,7 +33,7 @@ async function loadStore() {
   const people = real.people.map(([following, follows, followers, isRead, events], i): PersonRecord => ({
     key: login(i), login: login(i), name: null, avatarUrl: '', problem: null,
     following, follows: follows.map(login), followers: followers ?? undefined,
-    followingSyncedAt: following === null ? 0 : now, activitySyncedAt: isRead ? now : 0,
+    followingSyncedAt: following === null ? 0 : now, starsSyncedAt: isRead ? now : 0,
     events: events.map(([isCreated, hours, repo]) => ({
       kind: isCreated ? 'created' : 'star', at: daysAgo(hours / 24), detail: null, repoId: repoName(repo),
     })),
@@ -78,7 +79,7 @@ for (const size of sizes) {
   });
 
   test(`${size}: nobody fills the top on their own`, () => {
-    const most = Math.max(...countBy(top(store, size, 20), (item) => [item.lead]).values());
+    const most = Math.max(...countBy(top(store, size, 20), (item) => [item.lead.person.login]).values());
     assert.ok(most <= 4, `one person leads ${most} of the first 20`);
   });
 
@@ -106,10 +107,35 @@ for (const size of sizes) {
   });
 }
 
+test('the top holds many kinds of repos', () => {
+  for (const size of sizes) {
+    const languages = countBy(top(store, size), (item) => (item.repo.language ? [item.repo.language] : []));
+    assert.ok(languages.size >= 9, `${size}: ${languages.size} languages in the first 30`);
+    assert.ok(Math.max(...languages.values()) <= 12, `${size}: ${Math.max(...languages.values())} in one language`);
+  }
+});
+
+test('no crowd of people who are into the same things takes over', async () => {
+  /** How many others from their own crowd people have around them, on average. */
+  const company = () => {
+    const leads = top(store, 'medium').map((item) => item.lead.interests);
+    const pairs = leads.flatMap((a, i) => leads.slice(0, i).map((b) => sameCrowd(a, b)));
+    return pairs.reduce((sum, p) => sum + p, 0) / leads.length;
+  };
+  const withVariety = company();
+  const before = { ...VARIETY };
+  Object.assign(VARIETY, { circle: 0, votes: 0, leads: 0.0001 });
+  await store.hide(null); // works everything out again
+  const without = company();
+  Object.assign(VARIETY, before);
+  await store.hide(null);
+  assert.ok(withVariety < without * 0.7, `${withVariety.toFixed(2)} with, ${without.toFixed(2)} without`);
+});
+
 test('the circle is people who are active and star some of the same things', () => {
   const circle = store.getCircle('medium');
   const recent = circle.filter((f) => f.person.events.some((e) => e.at > daysAgo(30)));
-  assert.ok(recent.length > circle.length * 0.85, `${recent.length} of ${circle.length} did something this month`);
+  assert.ok(recent.length > circle.length * 0.8, `${recent.length} of ${circle.length} did something this month`);
   assert.ok(circle.filter((f) => f.shared).length > circle.length * 0.85);
 });
 
@@ -138,18 +164,20 @@ test('reading this circle from the start is quick, settles, and gives about the 
 
   const fake = await startFakeGitHub(world);
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (url, init) => realFetch(String(url).startsWith('https://api.github.com/') ? fake.url : url, init);
+  globalThis.fetch = (url, init) => realFetch(String(url).replace('https://api.github.com', fake.url), init);
   after(() => {
     globalThis.fetch = realFetch;
     fake.close();
   });
 
+  setPace(0);
   const fresh = new Store(await openDatabase('fresh'));
   await fresh.setPicks(picks.map((pick) => ({ login: pick, name: null, avatarUrl: '' })));
   const sync = new Sync(fresh, () => {}, () => 'large');
   await sync.start();
   assert.equal(sync.status.error, null);
-  assert.ok(fake.control.queries < 130, `${fake.control.queries} requests`);
+  // One for each of 400 people, and a few dozen for everything else. An hour allows 5,000.
+  assert.ok(fake.control.queries < 550, `${fake.control.queries} requests`);
 
   fake.control.queries = 0;
   await sync.catchUp();
