@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
 import { SIZES, type Size } from '../src/circle.ts';
 import { openDatabase } from '../src/db.ts';
-import { buildFeed, peopleBehind, type FeedOptions } from '../src/feed.ts';
+import { buildFeed, peopleBehind, sourcesOf, type FeedOptions } from '../src/feed.ts';
 import * as github from '../src/github.ts';
 import { Store } from '../src/store.ts';
 import { Sync } from '../src/sync.ts';
@@ -52,7 +52,7 @@ async function synced(...picks: string[]) {
 }
 
 const defaults: FeedOptions = {
-  sort: 'best', kinds: ['star', 'created'], language: '', search: '', maxStars: 0, createdWithinDays: 0, hideStarred: true,
+  sort: 'best', kinds: ['star', 'created'], language: '', search: '', from: '', maxStars: 0, createdWithinDays: 0, hideStarred: true,
 };
 const names = (store: Store, size: Size, options: Partial<FeedOptions> = {}, days = 30) =>
   buildFeed(store.getSignals({ size, since: daysAgo(days) }), { ...defaults, ...options }).items.map((i) => i.repo.name);
@@ -249,4 +249,16 @@ test('a circle never holds more than its size, and only as many as needed are re
   size = 'medium';
   await sync.catchUp();
   assert.deepEqual([store.getCircle('medium').length, read()], [SIZES.medium, SIZES.medium * 2]);
+});
+
+test('repos know which picks led to them', async () => {
+  const { store } = await synced('alice', 'bob');
+  const feed = buildFeed(store.getSignals({ size: 'large', since: daysAgo(30) }), defaults);
+  const sources = (name: string) => sourcesOf(feed.items.find((i) => i.repo.name === name)!);
+  // dan starred it, and both picks follow dan. Only alice follows erin.
+  assert.deepEqual(sources('x/both'), [{ login: 'alice', people: 1 }, { login: 'bob', people: 1 }]);
+  assert.deepEqual(sources('x/one'), [{ login: 'alice', people: 1 }]);
+  assert.deepEqual(sources('x/small'), []); // straight from alice
+  assert.deepEqual(names(store, 'large', { from: 'bob' }).sort(), ['x/both', 'x/huge']);
+  assert.equal(feed.sources.get('bob'), 2);
 });

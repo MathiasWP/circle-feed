@@ -17,6 +17,7 @@ export interface FeedOptions {
   kinds: EventKind[];
   language: string;
   search: string;
+  from: string; // only what this pick led to, by login. Empty means all picks
   maxStars: number; // 0 means no limit
   createdWithinDays: number; // 0 means any age
   hideStarred: boolean;
@@ -64,10 +65,34 @@ export function peopleBehind(item: FeedItem, now = Date.now()): FeedPerson[] {
   }));
 }
 
+/** Which picks led to a repo through people they follow, and through how many. Most first. */
+export function sourcesOf(item: FeedItem): { login: string; people: number }[] {
+  const people = new Map<string, Set<string>>();
+  for (const { isPick, via, person } of item.signals) {
+    if (isPick) continue; // already named as the one who did it
+    for (const login of via) people.set(login, (people.get(login) ?? new Set()).add(person.login));
+  }
+  return [...people].map(([login, set]) => ({ login, people: set.size })).sort((a, b) => b.people - a.people);
+}
+
+/** How many repos each pick led to, before any other filter. */
+function countSources(signals: Signal[]) {
+  const repos = new Map<string, Set<string>>();
+  for (const { via, repo } of signals) {
+    for (const login of via) {
+      const set = repos.get(login);
+      if (set) set.add(repo.id);
+      else repos.set(login, new Set([repo.id]));
+    }
+  }
+  return new Map([...repos].map(([login, set]) => [login, set.size]));
+}
+
 export function buildFeed(signals: Signal[], options: FeedOptions, now = Date.now()) {
   const byRepo = new Map<string, Signal[]>();
   for (const signal of signals) {
     if (!options.kinds.includes(signal.kind)) continue;
+    if (options.from && !signal.via.includes(options.from)) continue;
     const list = byRepo.get(signal.repo.id);
     if (list) list.push(signal);
     else byRepo.set(signal.repo.id, [signal]);
@@ -107,5 +132,9 @@ export function buildFeed(signals: Signal[], options: FeedOptions, now = Date.no
   // ISO dates sort correctly as plain text.
   if (options.sort === 'new') items.sort((a, b) => (a.latest < b.latest ? 1 : a.latest > b.latest ? -1 : 0));
   else items.sort((a, b) => b.score - a.score);
-  return { items, languages: [...languages].sort((a, b) => b[1] - a[1]).map(([name]) => name) };
+  return {
+    items,
+    languages: [...languages].sort((a, b) => b[1] - a[1]).map(([name]) => name),
+    sources: countSources(signals.filter((s) => options.kinds.includes(s.kind))),
+  };
 }

@@ -37,6 +37,7 @@ export interface Signal {
   person: Person;
   isPick: boolean;
   weight: number; // how much this person counts, where a pick is 1
+  via: string[]; // the picks who led here: the ones following this person, or the pick itself
   repo: Repo;
 }
 
@@ -289,17 +290,19 @@ export class Store {
     const circle = this.getCircle(options.size);
     const best = circle[0]?.value || 1;
     const members = [
-      ...this.getPicks().map((person) => ({ person, isPick: true, weight: 1 })),
+      ...this.getPicks().map((person) => ({ person, isPick: true, weight: 1, via: [person.login] })),
       // The best friend counts almost as much as a pick, the last one about a quarter.
-      ...circle.map(({ person, value }) => ({ person, isPick: false, weight: 0.25 + 0.65 * (value / best) })),
+      ...circle.map(({ person, value, followedBy }) => ({
+        person, isPick: false, weight: 0.25 + 0.65 * (value / best), via: followedBy.map((pick) => pick.login),
+      })),
     ];
 
     const signals: Signal[] = [];
-    for (const { person, isPick, weight } of members) {
+    for (const { person, isPick, weight, via } of members) {
       for (const { kind, at, detail, repoId } of person.events) {
         if (at < options.since) continue;
         const repo = this.#repos.get(repoId);
-        if (repo) signals.push({ kind, at, detail, person, isPick, weight, repo });
+        if (repo) signals.push({ kind, at, detail, person, isPick, weight, via, repo });
       }
     }
     return signals;
