@@ -15,8 +15,9 @@ export const SIZES = { picks: 0, small: 25, medium: 75, large: 200 };
 export type Size = keyof typeof SIZES;
 export const READ_FACTOR = 2;
 
-/** How many friends act as scouts, how many of their follows are read, how many must agree, and their say. */
-export const SCOUTS = { count: 30, follows: 100, agree: 3, say: 1.5 };
+/** How many friends act as scouts, how many of their follows are read, how many must agree, their say, and
+ * how many of their finds are read, as a share of the circle. */
+export const SCOUTS = { count: 30, follows: 100, agree: 3, say: 1.5, places: 0.3 };
 
 /** Someone who vouches for a person by following them. */
 export interface Vote {
