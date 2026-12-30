@@ -315,6 +315,11 @@ $('open-circle').onclick = () => {
 };
 $('close-circle').onclick = () => circleSheet.close();
 $('unhide').onclick = () => void hide(null);
+$('save-data').onclick = () => {
+  const url = URL.createObjectURL(new Blob([store.toText(Date.now())], { type: 'application/json' }));
+  el('a', { href: url, download: 'circle-feed.json' }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000); // Safari asks first, and needs it until then
+};
 circleSheet.onclick = (event) => {
   if (event.target === circleSheet) circleSheet.close(); // tapped outside
 };

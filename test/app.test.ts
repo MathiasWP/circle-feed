@@ -337,3 +337,17 @@ test('scouts never outvote your picks', () => {
   assert.ok(everyScout > byPicks(1));
   assert.ok(trust({ votes: votes(3), isFar: true, followers: 1500, starCount: 200 }) < byPicks(1));
 });
+
+test('a saved copy gives the same circle and feed, and leaves out the token', async () => {
+  const { store } = await synced('alice', 'bob');
+  const text = store.toText(Date.now());
+  assert.doesNotMatch(text, /token/i);
+  const { meta, people, repos } = JSON.parse(text);
+  const db = await openDatabase(`test-${databases++}`);
+  await db.save({ meta, people, repos });
+  const copy = new Store(db);
+  await copy.load();
+  const circle = (s: Store) => s.getFriends().map((f) => [f.person.login, f.shared]);
+  assert.deepEqual(circle(copy), circle(store));
+  assert.deepEqual(names(copy, 'large'), names(store, 'large'));
+});

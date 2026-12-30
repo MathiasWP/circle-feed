@@ -36,6 +36,9 @@ export interface Meta {
   pausedUntil?: number; // GitHub's limit was reached, so leave it alone until then
 }
 
+// Not needed to work out a circle or a feed, so left out of the copy people can save.
+const NOT_SAVED = new Set(['avatarUrl', 'pictureUrl', 'websiteUrl', 'description', 'problem']);
+
 const EMPTY: Meta = { picks: [], lastSync: 0, version: DATA_VERSION };
 
 /** One reason a repo is in the feed: this person did this, then. */
@@ -346,6 +349,12 @@ export class Store {
     for (const id of removeRepos) this.#repos.delete(id);
 
     if (removePeople.length || removeRepos.length) await this.#db.save({ removePeople, removeRepos });
+  }
+
+  /** All that is known, as text for a file. The GitHub token is kept elsewhere, so it is never in here. */
+  toText(now: number): string {
+    const all = { savedAt: new Date(now).toISOString(), meta: this.#meta, people: [...this.#people.values()], repos: [...this.#repos.values()] };
+    return JSON.stringify(all, (key, value) => (value === null || NOT_SAVED.has(key) ? undefined : value));
   }
 
   /** Everything your picks and circle did, one person at a time. */
