@@ -101,7 +101,7 @@ const store = new Store(
     throw error;
   }),
 );
-const sync = new Sync(store, onSyncChange, currentSize);
+const sync = new Sync(store, onSyncChange, currentSize, () => isChecked('release'));
 
 /** Shows progress, and refreshes the feed now and then as results come in. */
 function onSyncChange() {
@@ -277,6 +277,11 @@ function showFriends() {
     }),
   );
   if (!circle.length) $('friends').replaceChildren(el('li', { className: 'none' }, 'Only your picks are in the feed. Choose a bigger circle to see who joins.'));
+  const last = store.lastUpdate;
+  const count = (n: number) => n.toLocaleString('en');
+  $('usage').textContent = last
+    ? `The last update read ${plural(last.people, 'person', 'people')} in ${plural(last.seconds, 'second')}. It used ${count(last.points)} of your ${count(last.limit)} free GitHub points for this hour, and ${count(last.remaining)} are left.`
+    : '';
   $('unhide').hidden = !store.hiddenCount;
   $('unhide').textContent = `Bring back ${store.hiddenCount} hidden`;
 }
@@ -356,11 +361,12 @@ filters.addEventListener('input', (event) => {
   onTop.clear();
   saveFilters();
   clearTimeout(typing);
-  if ((event.target as HTMLInputElement).name === 'size') {
+  // A bigger circle, or releases, may need people to be read who haven't been yet.
+  if (['size', 'release'].includes((event.target as HTMLInputElement).name)) {
     showCircle();
     typing = setTimeout(() => {
       showFeed();
-      catchUp(false); // a bigger circle may bring in people not read yet
+      catchUp(false);
     });
     return;
   }
@@ -427,7 +433,7 @@ function why(people: FeedPerson[]) {
   return text;
 }
 
-/** "Through antfu (5), huntabyte (2) and 1 more". Tapping a name shows what they bring in. */
+/** "Through antfu (5), huntabyte (2) +1". Tapping a name shows what they bring in. */
 function through(item: FeedItem) {
   const sources = sourcesOf(item);
   if (!sources.length) return null;
@@ -439,8 +445,8 @@ function through(item: FeedItem) {
       people > 1 ? ` (${people})` : null,
     ),
   );
-  if (sources.length > 2) parts.push(`${sources.length - 2} more`);
-  return el('p', {}, 'Through ', ...joined(parts));
+  const names = parts.flatMap((part, i) => (i ? [', ', part] : [part]));
+  return el('p', {}, 'Through ', ...names, sources.length > 2 ? ` +${sources.length - 2}` : null);
 }
 
 /** The website's address, if it is a real one and not GitHub itself. */

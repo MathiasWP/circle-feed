@@ -42,6 +42,7 @@ export interface Activity {
   login: string;
   events: RepoEvent[];
   oldestStarSeen: string | null;
+  starsSeen: number;
 }
 
 /** An error whose message is written for the person using the app. */
@@ -62,6 +63,41 @@ interface GraphQLResponse {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/*
+  Pace. GitHub allows many requests at once, but no more than 60 seconds of its computing time
+  per minute, and suggests using response times to estimate that. So requests go out side by
+  side until the last minute adds up to nearly that much, and then they wait their turn.
+*/
+const SECONDS_PER_MINUTE = 50;
+let recent: { at: number; seconds: number }[] = [];
+let inFlight = 0;
+let pausedUntil = 0; // GitHub asked everyone to wait
+
+async function waitForTurn() {
+  for (;;) {
+    const now = Date.now();
+    recent = recent.filter((r) => now - r.at < 60_000);
+    const average = recent.length ? recent.reduce((sum, r) => sum + r.seconds, 0) / recent.length : 1;
+    const busy = recent.reduce((sum, r) => sum + r.seconds, 0) + inFlight * average;
+    if (now >= pausedUntil && (busy < SECONDS_PER_MINUTE || !inFlight)) return;
+    await sleep(Math.max(200, Math.min(2000, pausedUntil - now)));
+  }
+}
+
+export interface Usage {
+  points: number; // of the hourly allowance
+  limit: number;
+  remaining: number;
+}
+let usage: Usage = { points: 0, limit: 0, remaining: 0 };
+
+/** What was used since the last time this was called. */
+export function takeUsage(): Usage {
+  const taken = usage;
+  usage = { ...usage, points: 0 };
+  return taken;
+}
+
 let token = '';
 let onWait: (isWaiting: boolean) => void = () => {};
 
@@ -75,6 +111,9 @@ export function setToken(value: string) {
 }
 
 async function request(query: string, variables: Record<string, unknown>, tries = 2, attempt = 1): Promise<any> {
+  await waitForTurn();
+  const started = Date.now();
+  inFlight++;
   let response: Response;
   try {
     response = await fetch(ENDPOINT, {
@@ -92,6 +131,9 @@ async function request(query: string, variables: Record<string, unknown>, tries 
       return request(query, variables, tries, attempt + 1);
     }
     throw new GitHubError('network', 'Could not reach GitHub. Check your connection and try again.');
+  } finally {
+    inFlight--;
+    recent.push({ at: Date.now(), seconds: (Date.now() - started) / 1000 });
   }
 
   if (response.status === 401) {
@@ -101,8 +143,9 @@ async function request(query: string, variables: Record<string, unknown>, tries 
   if (response.status === 403 || response.status === 429) {
     const wait = Number(response.headers.get('retry-after') ?? 60);
     if (wait <= 120 && attempt < 3) {
+      pausedUntil = Math.max(pausedUntil, Date.now() + wait * 1000);
       onWait(true);
-      await sleep(wait * 1000);
+      await sleep(pausedUntil - Date.now());
       onWait(false);
       return request(query, variables, tries, attempt + 1);
     }
@@ -127,6 +170,8 @@ async function request(query: string, variables: Record<string, unknown>, tries 
   // Unknown or blocked users come back as null plus an error, which callers handle.
   if (!body.data) throw new GitHubError('other', errors[0]?.message ?? 'GitHub sent an empty answer.');
 
+  const rate = body.data.rateLimit;
+  if (rate) usage = { points: usage.points + rate.cost, limit: rate.limit, remaining: rate.remaining };
   return body.data;
 }
 
@@ -175,7 +220,7 @@ export async function getFollowing(
   const ask = (person: string, tries: number) =>
     request(
       `query ($login: String!, $after: String) {
-        owner: user(login: $login) { ${fieldsWith(person)} } rateLimit { remaining resetAt }
+        owner: user(login: $login) { ${fieldsWith(person)} } rateLimit { cost limit remaining resetAt }
       }`,
       { login, after },
       tries,
@@ -188,7 +233,7 @@ export async function getFollowing(
           throw error;
         })
       : await request(
-          `query ($after: String) { owner: viewer { ${fieldsWith(PERSON)} } rateLimit { remaining resetAt } }`,
+          `query ($after: String) { owner: viewer { ${fieldsWith(PERSON)} } rateLimit { cost limit remaining resetAt } }`,
           { after },
         );
 
@@ -223,24 +268,34 @@ const REPO_FIELDS = `id nameWithOwner description stargazerCount createdAt isPri
   primaryLanguage { name color }
   homepageUrl pushedAt isArchived usesCustomOpenGraphImage openGraphImageUrl`;
 
-const FULL_QUERY = {
-  repo: `fragment repo on Repository { ${REPO_FIELDS} repositoryTopics(first: 8) { nodes { topic { name } } } }`,
-  user: `starredRepositories(first: 30, orderBy: { field: STARRED_AT, direction: DESC }) {
-      edges { starredAt node { ...repo } }
-    }
-    created: repositories(first: 5, ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false,
-      orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...repo } }
-    active: repositories(first: 5, ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false,
-      orderBy: { field: PUSHED_AT, direction: DESC }) { nodes { ...repo latestRelease { tagName publishedAt } } }`,
-};
+/** How much to ask about each person. Less is faster, so ask for no more than is of use. */
+export interface Ask {
+  stars: number;
+  created: number;
+  releases: number;
+  topics: number;
+}
 
-/** For people GitHub is too slow to answer everything about. */
-const LIGHT_QUERY = {
-  repo: `fragment repo on Repository { ${REPO_FIELDS} }`,
-  user: `starredRepositories(first: 10, orderBy: { field: STARRED_AT, direction: DESC }) {
-      edges { starredAt node { ...repo } }
-    }`,
-};
+export const ASK = {
+  pick: { stars: 30, created: 5, releases: 0, topics: 6 },
+  friend: { stars: 20, created: 3, releases: 0, topics: 6 },
+  /** For people read before, where only the last few things can be new. */
+  update: { stars: 6, created: 2, releases: 0, topics: 6 },
+  /** For people GitHub is too slow to answer everything about. */
+  light: { stars: 10, created: 0, releases: 0, topics: 0 },
+} satisfies Record<string, Ask>;
+
+const repoFragment = ({ topics }: Ask) => `fragment repo on Repository { ${REPO_FIELDS}
+  ${topics ? `repositoryTopics(first: ${topics}) { nodes { topic { name } } }` : ''} }`;
+
+const userFields = ({ stars, created, releases }: Ask) => `
+  starredRepositories(first: ${stars}, orderBy: { field: STARRED_AT, direction: DESC }) {
+    edges { starredAt node { ...repo } }
+  }
+  ${created ? `created: repositories(first: ${created}, ${OWN}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...repo } }` : ''}
+  ${releases ? `active: repositories(first: ${releases}, ${OWN}, orderBy: { field: PUSHED_AT, direction: DESC }) {
+    nodes { ...repo latestRelease { tagName publishedAt } } }` : ''}`;
+const OWN = 'ownerAffiliations: OWNER, privacy: PUBLIC, isFork: false';
 
 function toRepo(node: any): Repo | null {
   // A token with wide access could see private repos. They never enter the feed.
@@ -287,7 +342,7 @@ function toActivity(login: string, user: any): Activity {
     }
   }
 
-  return { login, events, oldestStarSeen };
+  return { login, events, oldestStarSeen, starsSeen: user.starredRepositories?.edges?.length ?? 0 };
 }
 
 interface ActivityResult {
@@ -295,11 +350,11 @@ interface ActivityResult {
   checkBudget: () => void;
 }
 
-async function askForActivity(logins: string[], query: typeof FULL_QUERY): Promise<ActivityResult> {
+async function askForActivity(logins: string[], ask: Ask): Promise<ActivityResult> {
   const params = logins.map((_, i) => `$l${i}: String!`).join(', ');
-  const users = logins.map((_, i) => `u${i}: user(login: $l${i}) { ${query.user} }`).join('\n');
+  const users = logins.map((_, i) => `u${i}: user(login: $l${i}) { ${userFields(ask)} }`).join('\n');
   const data = await request(
-    `query (${params}) { ${users} rateLimit { remaining resetAt } } ${query.repo}`,
+    `query (${params}) { ${users} rateLimit { cost limit remaining resetAt } } ${repoFragment(ask)}`,
     Object.fromEntries(logins.map((login, i) => [`l${i}`, login])),
     1, // retrying the same heavy request rarely helps, asking for less does
   );
@@ -316,22 +371,22 @@ const isTooSlow = (error: unknown) =>
  * If that is too much for GitHub, it asks for half the people at a time, then for less about
  * each person. People GitHub no longer knows, or can't answer for, are left out.
  */
-export async function getActivity(logins: string[]): Promise<ActivityResult> {
+export async function getActivity(logins: string[], ask: Ask): Promise<ActivityResult> {
   try {
-    return await askForActivity(logins, FULL_QUERY);
+    return await askForActivity(logins, ask);
   } catch (error) {
     if (!isTooSlow(error)) throw error;
   }
 
   if (logins.length > 1) {
     const middle = Math.ceil(logins.length / 2);
-    const first = await getActivity(logins.slice(0, middle));
-    const second = await getActivity(logins.slice(middle));
+    const first = await getActivity(logins.slice(0, middle), ask);
+    const second = await getActivity(logins.slice(middle), ask);
     return { activity: [...first.activity, ...second.activity], checkBudget: second.checkBudget };
   }
 
   try {
-    return await askForActivity(logins, LIGHT_QUERY);
+    return await askForActivity(logins, ASK.light);
   } catch (error) {
     if (!isTooSlow(error)) throw error;
   }

@@ -1,8 +1,8 @@
 // Fetches news from the circle and stores it. One sync runs at a time, across tabs too.
 
 import type { Size } from './circle.ts';
-import { getActivity, getFollowing, getMyStars, GitHubError, setWaitListener } from './github.ts';
-import type { Store } from './store.ts';
+import { ASK, getActivity, getFollowing, getMyStars, GitHubError, setWaitListener, takeUsage, type Ask } from './github.ts';
+import type { PersonRecord, Store } from './store.ts';
 
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
@@ -13,6 +13,7 @@ const PATIENCE = {
 };
 
 const MAX_BATCH = 10;
+const SIDE_BY_SIDE = 6; // requests at once. github.ts holds them back if GitHub gets busy
 const MAX_FOLLOWING = 1000; // read per pick
 
 export interface SyncStatus {
@@ -54,10 +55,12 @@ export class Sync {
   #onChange: () => void;
   #again = false;
   #size: () => Size;
+  #wantsReleases: () => boolean;
 
   /** `size` is the circle in use now, since nobody outside it is worth checking. */
-  constructor(store: Store, onChange: () => void = () => {}, size: () => Size = () => 'large') {
+  constructor(store: Store, onChange: () => void = () => {}, size: () => Size = () => 'large', wantsReleases = () => false) {
     this.#size = size;
+    this.#wantsReleases = wantsReleases;
     this.#store = store;
     this.#onChange = onChange;
     setWaitListener((waiting) => this.#update({ waiting }));
@@ -75,7 +78,7 @@ export class Sync {
     const isDue =
       this.#store.picksToExpand(now - 24 * HOUR).length ||
       this.#store.peopleToSync(now - picks, 'picks').length ||
-      this.#store.peopleToSync(now - circle, this.#size()).length;
+      this.#store.peopleToSync(now - circle, this.#size(), this.#wantsReleases()).length;
     if (isDue && !this.status.running && now > this.#store.pausedUntil) await this.#start(quiet);
   }
 
@@ -87,6 +90,8 @@ export class Sync {
     }
     this.#update({ ...IDLE, running: true, quiet, step: 'Checking your picks' });
     let error: Error | null = null;
+    const started = Date.now();
+    takeUsage(); // start counting from zero
     try {
       await onlyOneTab(async () => {
         await this.#store.load(); // another tab may have been here since
@@ -95,7 +100,9 @@ export class Sync {
           await this.#run();
         } while (this.#again);
         await this.#store.tidy();
-        await this.#store.setLastSync(Date.now());
+        const people = this.status.checked;
+        const seconds = Math.round((Date.now() - started) / 1000);
+        await this.#store.setLastSync(Date.now(), people ? { ...takeUsage(), people, seconds } : undefined);
       });
     } catch (reason) {
       error = reason as Error;
@@ -108,58 +115,84 @@ export class Sync {
     const now = Date.now();
     const patience = this.status.quiet ? PATIENCE.automatic : PATIENCE.asked;
 
+    const releases = this.#wantsReleases();
+
     // Your picks first, so there is something to read quickly.
-    const due = new Set(this.#store.peopleToSync(now - patience.picks, 'picks'));
-    const picks = this.#store.getPicks().map((p) => p.login);
-    await this.#checkPicks(picks.filter((login) => due.has(login)));
+    const picks = this.#store.peopleToSync(now - patience.picks, 'picks', releases);
+    this.#begin('Checking your picks', picks.length);
+    await this.#sideBySide(picks, () => 1, ([pick]) => this.#read([pick], ASK.pick));
 
     const toExpand = this.#store.picksToExpand(now - 24 * HOUR);
     this.#begin('Finding people', toExpand.length);
-    if (this.#store.myStarsAt < now - 24 * HOUR) await this.#store.setMyStars(await getMyStars(), now);
-    for (const login of toExpand) {
-      await this.#store.saveFollowing(login, await getFollowing(login, MAX_FOLLOWING), now);
-      this.#advance(1);
-    }
+    await Promise.all([
+      this.#readMyStars(now),
+      this.#sideBySide(toExpand, () => 1, async ([login]) => {
+        await this.#store.saveFollowing(login, await getFollowing(login, MAX_FOLLOWING), now);
+        this.#advance(1);
+      }),
+    ]);
 
-    await this.#checkCrowd(this.#store.peopleToSync(now - patience.circle, this.#size()));
-  }
-
-  /** Picks are few and matter most, so ask about each one separately and all at once. */
-  async #checkPicks(logins: string[]) {
-    this.#begin('Checking your picks', logins.length);
-    const waiting = [...logins];
-    const work = async () => {
-      for (let login = waiting.shift(); login && !this.#again; login = waiting.shift()) await this.#check([login]);
-    };
-    const results = await Promise.allSettled(Array.from({ length: 5 }, work));
-    const failed = results.find((r) => r.status === 'rejected');
-    if (failed) throw failed.reason;
-  }
-
-  /**
-   * Everyone else, in groups and one request at a time, which is what GitHub asks of apps.
-   * Groups grow while GitHub answers quickly and shrink when it doesn't.
-   */
-  async #checkCrowd(logins: string[]) {
-    this.#begin('Checking people they follow', logins.length);
-    let size = 4;
-    for (let i = 0; i < logins.length && !this.#again; ) {
-      const batch = logins.slice(i, i + size);
+    const crowd = this.#store
+      .peopleToSync(now - patience.circle, this.#size(), releases)
+      .filter((p) => !this.#store.isPick(p.key));
+    this.#begin('Checking people they follow', crowd.length);
+    // Groups grow while GitHub answers quickly and shrink when it doesn't.
+    let size = 6;
+    await this.#sideBySide(crowd, () => size, async (group) => {
       const started = performance.now();
-      await this.#check(batch);
+      await this.#read(group, ASK.friend);
       const seconds = (performance.now() - started) / 1000;
       if (seconds > 5) size = Math.max(1, Math.floor(size / 2));
-      else if (seconds < 2.5) size = Math.min(MAX_BATCH, size + 2);
-      i += batch.length;
-    }
+      else if (seconds < 2.5) size = Math.min(MAX_BATCH, size + 1);
+    });
   }
 
-  async #check(logins: string[]) {
-    const { activity, checkBudget } = await getActivity(logins);
-    await this.#store.saveActivity(logins, activity, Date.now());
-    this.#advance(logins.length);
-    this.status.checked += logins.length;
+  async #readMyStars(now: number) {
+    if (this.#store.myStarsAt < now - 24 * HOUR) await this.#store.setMyStars(await getMyStars(), now);
+  }
+
+  /** Works through a list in groups, several at a time, in order. Stops at the first problem. */
+  async #sideBySide<T>(list: T[], groupSize: () => number, work: (group: T[]) => Promise<void>) {
+    let next = 0;
+    let failure: unknown = null;
+    const lane = async () => {
+      while (next < list.length && !failure && !this.#again) {
+        const group = list.slice(next, next + groupSize());
+        next += group.length;
+        await work(group).catch((error) => (failure ??= error));
+      }
+    };
+    await Promise.all(Array.from({ length: SIDE_BY_SIDE }, lane));
+    if (failure) throw failure;
+  }
+
+  /** Reads what people did. Those read before are only asked for their latest few things. */
+  async #read(people: PersonRecord[], ask: Ask) {
+    const releases = this.#wantsReleases();
+    const isKnown = (p: PersonRecord) => p.activitySyncedAt > 0 && (!releases || Boolean(p.hasReleases));
+    const known = people.filter(isKnown);
+    const others = people.filter((p) => !isKnown(p));
+
+    if (known.length) {
+      const activity = await this.#fetch(known, ASK.update, releases);
+      // If everything it returned is new, there may be more in between.
+      for (const person of known) {
+        const newest = person.events.reduce((max, e) => (e.kind === 'star' && e.at > max ? e.at : max), '');
+        const stars = activity.find((a) => a.login.toLowerCase() === person.key);
+        if (stars && stars.starsSeen === ASK.update.stars && stars.oldestStarSeen! > newest) others.push(person);
+      }
+    }
+    if (others.length) await this.#fetch(others, ask, releases);
+    this.#advance(people.length);
+    this.status.checked += people.length;
+  }
+
+  async #fetch(people: PersonRecord[], ask: Ask, releases: boolean) {
+    const logins = people.map((p) => p.login);
+    const { activity, checkBudget } = await getActivity(logins, releases ? { ...ask, releases: 3 } : ask);
+    await this.#store.saveActivity(logins, activity, Date.now(), releases);
     checkBudget();
+    return activity;
   }
 
   #begin(step: keyof typeof STEPS, total: number) {

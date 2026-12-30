@@ -193,6 +193,7 @@ h1 a { text-decoration: none; }
 #friends .plain { width: 34px; margin: 0 -9px 0 -8px; padding: 0; }
 #friends svg { width: 14px; height: 14px; }
 #friends .none { color: var(--muted); }
+#usage { padding: 16px 0 4px; border-top: 1px solid var(--line); }
 #unhide { margin: 8px 0 0 -8px; }
 
 /* ---------- Sorting and filters ---------- */

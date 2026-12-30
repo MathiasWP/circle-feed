@@ -2,7 +2,7 @@
 
 import { habits, READ_FACTOR, SIZES, taste, trust, value, type Size, type Star } from './circle.ts';
 import type { Database } from './db.ts';
-import type { Activity, EventKind, Person, Repo } from './github.ts';
+import type { Activity, EventKind, Person, Repo, Usage } from './github.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
 const KEEP_DAYS = 366; // the longest period the feed offers
@@ -15,13 +15,21 @@ export interface PersonRecord extends Person {
   problem: string | null;
   followingSyncedAt: number;
   activitySyncedAt: number;
+  hasReleases?: boolean; // read while releases were wanted
   events: { kind: EventKind; at: string; detail: string | null; repoId: string }[];
+}
+
+/** What the last update that read anyone took. */
+export interface LastUpdate extends Usage {
+  people: number;
+  seconds: number;
 }
 
 export interface Meta {
   picks: string[];
   lastSync: number;
   version?: number;
+  lastUpdate?: LastUpdate;
   myStars?: { ids: string[]; at: number };
   hidden?: string[]; // people you don't want in your circle
   pausedUntil?: number; // GitHub's limit was reached, so leave it alone until then
@@ -86,8 +94,12 @@ export class Store {
     return this.#meta.lastSync;
   }
 
-  async setLastSync(lastSync: number) {
-    this.#meta = { ...this.#meta, lastSync };
+  get lastUpdate() {
+    return this.#meta.lastUpdate;
+  }
+
+  async setLastSync(lastSync: number, lastUpdate = this.#meta.lastUpdate) {
+    this.#meta = { ...this.#meta, lastSync, lastUpdate };
     await this.#db.save({ meta: this.#meta });
   }
 
@@ -114,6 +126,10 @@ export class Store {
     };
     this.#people.set(key, person);
     return person;
+  }
+
+  isPick(key: string) {
+    return this.#meta.picks.includes(key);
   }
 
   getPicks(): PersonRecord[] {
@@ -209,12 +225,14 @@ export class Store {
    * People whose stars to read, picks first. For friends it goes by trust alone, which doesn't
    * shift as stars come in, and reads some more than fit so the best of them can be chosen.
    */
-  peopleToSync(syncedBefore: number, size: Size): string[] {
+  peopleToSync(syncedBefore: number, size: Size, releases = false): PersonRecord[] {
     const friends = [...this.getFriends()]
       .sort((a, b) => b.trust - a.trust || (a.person.key < b.person.key ? -1 : 1))
       .slice(0, SIZES[size] * READ_FACTOR)
       .map((f) => f.person);
-    return [...this.getPicks(), ...friends].filter((p) => p.activitySyncedAt < syncedBefore).map((p) => p.login);
+    return [...this.getPicks(), ...friends].filter(
+      (p) => p.activitySyncedAt < syncedBefore || (releases && !p.hasReleases),
+    );
   }
 
   async saveFollowing(login: string, result: { total: number; people: Person[] } | null, now: number) {
@@ -235,7 +253,7 @@ export class Store {
     await this.#db.save({ people: [...changed, updated] });
   }
 
-  async saveActivity(asked: string[], activity: Activity[], now: number) {
+  async saveActivity(asked: string[], activity: Activity[], now: number, hasReleases = false) {
     const found = new Map(activity.map((a) => [toKey(a.login), a]));
     const oldest = new Date(now - KEEP_DAYS * DAY).toISOString();
     const people: PersonRecord[] = [];
@@ -245,7 +263,7 @@ export class Store {
       const person = this.#people.get(toKey(login));
       if (!person) continue;
       // Marked as checked even if GitHub had nothing, so they aren't retried every time.
-      const updated = { ...person, activitySyncedAt: now };
+      const updated: PersonRecord = { ...person, activitySyncedAt: now, hasReleases: hasReleases || person.hasReleases };
       const news = found.get(person.key);
       if (news) {
         const id = (e: { kind: string; repoId: string }) => `${e.kind} ${e.repoId}`;

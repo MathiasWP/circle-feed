@@ -46,7 +46,9 @@ If GitHub refuses to list who people follow or star with a fine-grained token, u
 
 ## How it works
 
-**What it reads.** For each person: their 30 latest stars, 5 newest repos, and the latest release of the 5 repos they pushed to last. Results are kept for a year, so the feed's history grows over time.
+**What it reads.** The latest 30 stars of each pick and 20 of everyone else, their newest repos, and releases if you turn those on. Someone read before is only asked for their latest few things. Results are kept for a year, so the feed's history grows over time.
+
+**How it stays fast.** Up to six requests run side by side, each about several people. GitHub allows 60 seconds of its computing time per minute, so the app adds up response times and slows down before it gets there. The circle list shows how long the last update took and how much of GitHub's free hourly allowance it used.
 
 **When it updates.** When you save your picks or press Update. It also catches up quietly when you open the page: picks after an hour, everyone else after 12. Only people who could be in your circle are checked. The page has to stay open meanwhile, and it carries on where it left off if it was cut short.
 

@@ -46,7 +46,7 @@ const newStore = async () => new Store(await openDatabase(`test-${databases++}`)
 async function synced(...picks: string[]) {
   const store = await newStore();
   await store.setPicks(picks.map(person));
-  const sync = new Sync(store);
+  const sync = new Sync(store, () => {}, () => 'large', () => true); // releases included
   await sync.start();
   return { store, sync };
 }
@@ -95,7 +95,7 @@ test('removing a pick removes their circle, and unstarred repos disappear', asyn
   await store.setPicks([person('bob')]);
   assert.ok(!names(store, 'large').includes('x/one'));
 
-  const { activity } = await github.getActivity(['bob']);
+  const { activity } = await github.getActivity(['bob'], github.ASK.pick);
   activity[0].events = activity[0].events.filter((e) => e.repo.name !== 'x/huge');
   activity[0].oldestStarSeen = daysAgo(90);
   await store.saveActivity(['bob'], activity, Date.now());
@@ -105,7 +105,7 @@ test('removing a pick removes their circle, and unstarred repos disappear', asyn
 
 test('requests that are too heavy are split', async () => {
   fake.control.maxUsersPerQuery = 1;
-  const { activity } = await github.getActivity(['alice', 'bob', 'dan', 'nobody']);
+  const { activity } = await github.getActivity(['alice', 'bob', 'dan', 'nobody'], github.ASK.friend);
   assert.deepEqual(activity.map((a) => a.login), ['alice', 'bob', 'dan']);
 });
 
@@ -261,4 +261,45 @@ test('repos know which picks led to them', async () => {
   assert.deepEqual(sources('x/small'), []); // straight from alice
   assert.deepEqual(names(store, 'large', { from: 'bob' }).sort(), ['x/both', 'x/huge']);
   assert.equal(feed.sources.get('bob'), 2);
+});
+
+test('someone read before is only asked for news, unless there may be a gap', async () => {
+  const names30 = Array.from({ length: 30 }, (_, i) => `y/r${i}`);
+  world.repos.push(...names30.map((name) => ({ name })));
+  world.users.busy = { stars: names30.slice(20).map((name, i): [string, number] => [name, 10 + i]) };
+  const store = await newStore();
+  await store.setPicks([person('busy')]);
+  const sync = new Sync(store);
+  await sync.start();
+  const count = () => store.getSignals({ size: 'picks', since: daysAgo(30) }).length;
+  assert.equal(count(), 10);
+
+  const again = async () => {
+    const [record] = store.getPicks();
+    await store.saveActivity([record.login], [], Date.now() - 3_600_000 * 2); // pretend it was a while ago
+    fake.control.queries = 0;
+    await sync.start();
+    return fake.control.queries;
+  };
+  world.users.busy.stars!.push(['y/r0', 1]); // one new star: a single small request finds it
+  assert.equal(await again(), 1);
+  assert.equal(count(), 11);
+
+  world.users.busy.stars!.push(...names30.slice(1, 12).map((name, i): [string, number] => [name, 0.1 + i / 20]));
+  assert.equal(await again(), 2); // more than fit in the small one, so it asks for the rest
+  assert.equal(count(), 22);
+});
+
+test('releases are only read when wanted, and then for everyone', async () => {
+  const store = await newStore();
+  await store.setPicks([person('alice')]);
+  let wanted = false;
+  const sync = new Sync(store, () => {}, () => 'picks', () => wanted);
+  await sync.start();
+  assert.deepEqual(names(store, 'picks', { kinds: ['release'] }), []);
+  wanted = true;
+  await sync.catchUp();
+  assert.deepEqual(names(store, 'picks', { kinds: ['release'] }), ['alice/own']);
+  assert.equal(store.lastUpdate!.people, 1);
+  assert.ok(store.lastUpdate!.points > 0);
 });
