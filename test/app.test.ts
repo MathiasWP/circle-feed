@@ -1,7 +1,7 @@
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
-import { SIZES, type Size } from '../src/circle.ts';
+import { SIZES, trust, type Size } from '../src/circle.ts';
 import { openDatabase } from '../src/db.ts';
 import { buildFeed, peopleBehind, sourcesOf, type FeedOptions } from '../src/feed.ts';
 import * as github from '../src/github.ts';
@@ -256,9 +256,9 @@ test('repos know which picks led to them', async () => {
   const feed = buildFeed(store.getSignals({ size: 'large', since: daysAgo(30) }), defaults);
   const sources = (name: string) => sourcesOf(feed.items.find((i) => i.repo.name === name)!);
   // dan starred it, and both picks follow dan. Only alice follows erin.
-  assert.deepEqual(sources('x/both'), [{ login: 'alice', people: 1 }, { login: 'bob', people: 1 }]);
-  assert.deepEqual(sources('x/one'), [{ login: 'alice', people: 1 }]);
-  assert.deepEqual(sources('x/small'), []); // straight from alice
+  assert.deepEqual(sources('x/both'), { logins: ['alice', 'bob'], isFar: false });
+  assert.deepEqual(sources('x/one'), { logins: ['alice'], isFar: false });
+  assert.deepEqual(sources('x/small').logins, []); // straight from alice
   assert.deepEqual(names(store, 'large', { from: 'bob' }).sort(), ['x/both', 'x/huge']);
   assert.equal(feed.sources.get('bob'), 2);
 });
@@ -302,4 +302,38 @@ test('releases are only read when wanted, and then for everyone', async () => {
   assert.deepEqual(names(store, 'picks', { kinds: ['release'] }), ['alice/own']);
   assert.equal(store.lastUpdate!.people, 1);
   assert.ok(store.lastUpdate!.points > 0);
+});
+
+test('scouts can bring in someone no pick follows, if enough of them agree', async () => {
+  const scouts = ['s1', 's2', 's3', 's4'];
+  Object.assign(world.users, {
+    root: { follows: scouts, stars: [['x/small', 2]] },
+    maker: { stars: [['x/gemstone', 2], ['x/small', 9]] },
+    unproven: { stars: [['x/one', 2]] },
+  });
+  scouts.forEach((name, i) => (world.users[name] = { follows: i < 2 ? ['maker', 'unproven', 'root'] : ['maker'], stars: [['x/both', 3 + i]] }));
+  world.repos.push({ name: 'x/gemstone', stars: 40 });
+
+  const { store, sync } = await synced('root');
+  const maker = store.getFriends().find((f) => f.person.login === 'maker')!;
+  assert.deepEqual(maker.scouts.map((s) => s.login).sort(), scouts);
+  assert.deepEqual(maker.followedBy.map((p) => p.login), ['root']); // the pick it goes back to
+  assert.ok(!store.getFriends().some((f) => f.person.login === 'unproven')); // only two follow them
+
+  const feed = buildFeed(store.getSignals({ size: 'large', since: daysAgo(30) }), defaults);
+  const gem = feed.items.find((i) => i.repo.name === 'x/gemstone')!;
+  assert.deepEqual(sourcesOf(gem), { logins: ['root'], isFar: true });
+
+  fake.control.queries = 0;
+  await sync.catchUp();
+  assert.equal(fake.control.queries, 0); // and it settles, instead of finding more to do each time
+});
+
+test('scouts never outvote your picks', () => {
+  const votes = (count: number) => Array.from({ length: count }, () => ({ following: 150 }));
+  const everyScout = trust({ votes: votes(30), isFar: true, followers: 1500, starCount: 200 });
+  const byPicks = (count: number) => trust({ votes: votes(count), followers: 1500, starCount: 200 });
+  assert.ok(everyScout < byPicks(2));
+  assert.ok(everyScout > byPicks(1));
+  assert.ok(trust({ votes: votes(3), isFar: true, followers: 1500, starCount: 200 }) < byPicks(1));
 });

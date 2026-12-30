@@ -103,16 +103,21 @@ const store = new Store(
 );
 const sync = new Sync(store, onSyncChange, currentSize, () => isChecked('release'));
 
+let wasQuiet = false;
+
 /** Shows progress, and refreshes the feed now and then as results come in. */
 function onSyncChange() {
   if (!getToken()) return;
   showStatus();
-  const { running, error } = sync.status;
+  const { running, quiet, error } = sync.status;
   if (error) setStatus(explain(error), true);
   if (location.hash === '#people' || !getToken()) return;
 
-  // With little to read, show repos as they come in. Otherwise the list changes once, at the end.
-  if (running && items.length >= 10) return;
+  // With little to read, show repos as they come in. Otherwise the list changes when the circle
+  // has been read, and once more if scouts found something.
+  const isReady = quiet && !wasQuiet;
+  wasQuiet = running && quiet;
+  if (running && items.length >= 10 && !isReady) return;
   if (isReading()) announceNews();
   else showFeed();
 }
@@ -154,8 +159,7 @@ function showStatus() {
 
   if (waiting) setStatus('GitHub asked for a short break');
   else if (running && quiet) setStatus('Catching up');
-  else if (running && total && progress > 0.25) setStatus(`${Math.round((done / total) * 100)}%`);
-  else if (running) setStatus(step);
+  else if (running) setStatus(`${Math.round(progress * 100)}%`);
   else if (sync.status.step && !checked) setStatus('Up to date');
   else setStatus(store.lastSync ? (age(store.lastSync) ? `Updated ${age(store.lastSync)!.short} ago` : 'Up to date') : '');
   showCircle();
@@ -164,19 +168,17 @@ function showStatus() {
 
 /** The line above the list: how it is sorted, or what is going on while it grows. */
 function explainOrder() {
-  const { running, quiet, done, total, progress, waiting } = sync.status;
+  const { running, quiet, step, waiting } = sync.status;
   const from = field('from').value;
   let text = from ? `What ${from} brings in, directly or through people they follow.` : ORDERS[field('sort').value];
   if (waiting) text = 'GitHub asked for a short break. This carries on by itself in about a minute.';
   else if (running && !quiet) {
-    text = 'Finding the people your picks follow.';
-    if (total && progress > 0.25) {
-      // More people are read than fit, so say why the numbers differ.
-      const room = SIZES[currentSize()];
-      const candidates = Math.min(room * READ_FACTOR, store.getFriends().length);
-      text = candidates > room ? `Reading ${candidates} people to find the best ${room} for your circle.` : 'Reading what your circle starred.';
-      text += ` ${Math.round((done / total) * 100)}% done.`;
-    }
+    // More people are read than fit, so say why the numbers differ.
+    const room = SIZES[currentSize()];
+    const candidates = Math.min(room * READ_FACTOR, store.getFriends().length);
+    if (step === 'Reading your circle' && candidates > room) text = `Reading ${candidates} people to find the best ${room} for your circle.`;
+    else if (step === 'Reading your circle') text = 'Reading what your circle starred.';
+    else text = 'Finding the people your picks follow.';
     if (items.length >= 10) text += ' New repos show up when this is done.';
   }
   const all = el('button', { type: 'button', className: 'inline', onclick: () => showOnlyFrom('') }, 'Show all');
@@ -253,11 +255,12 @@ function showCircle() {
   $('circle-count').textContent = plural(people.length, 'person', 'people');
 }
 
-/** "Followed by alice and 2 more picks" */
-function reasonFor({ followedBy }: Friend) {
+/** "Followed by alice and 2 more picks", or by people in your circle if no pick does. */
+function reasonFor({ followedBy, scouts }: Friend) {
+  if (scouts.length) return `Followed by ${scouts.length} people in your circle, like ${scouts[0].login}`;
   const [first, ...rest] = followedBy;
-  const who = rest.length === 1 ? `${first.login} and ${rest[0].login}` : rest.length ? `${first.login} and ${rest.length} more picks` : first.login;
-  return `Followed by ${who}`;
+  if (!rest.length) return `Followed by ${first.login}`;
+  return `Followed by ${first.login} and ${rest.length === 1 ? rest[0].login : `${rest.length} more picks`}`;
 }
 
 function showFriends() {
@@ -433,20 +436,15 @@ function why(people: FeedPerson[]) {
   return text;
 }
 
-/** "Through antfu (5), huntabyte (2) +1". Tapping a name shows what they bring in. */
+/** "Followed by antfu and huntabyte". Tapping a name shows everything that pick brings in. */
 function through(item: FeedItem) {
-  const sources = sourcesOf(item);
-  if (!sources.length) return null;
-  const parts: (Node | string)[] = sources.slice(0, 2).map(({ login, people }) =>
-    el(
-      'span',
-      {},
-      el('button', { type: 'button', className: 'inline', title: `Show what ${login} brings in`, onclick: () => showOnlyFrom(login) }, login),
-      people > 1 ? ` (${people})` : null,
-    ),
-  );
-  const names = parts.flatMap((part, i) => (i ? [', ', part] : [part]));
-  return el('p', {}, 'Through ', ...names, sources.length > 2 ? ` +${sources.length - 2}` : null);
+  const { logins, isFar } = sourcesOf(item);
+  if (!logins.length) return null;
+  const parts: (Node | string)[] = logins
+    .slice(0, 2)
+    .map((login) => el('button', { type: 'button', className: 'inline', title: `Show what ${login} brings in`, onclick: () => showOnlyFrom(login) }, login));
+  if (logins.length > 2) parts.push('others');
+  return el('p', {}, isFar ? 'Found through ' : 'Followed by ', ...joined(parts));
 }
 
 /** The website's address, if it is a real one and not GitHub itself. */
@@ -484,8 +482,8 @@ const rows = new Map<string, { version: string; row: HTMLElement }>();
 /** The row for a repo, reused while nothing about it has changed. */
 function rowFor(item: FeedItem) {
   const { stars, pictureUrl, websiteUrl } = item.repo;
-  const sources = sourcesOf(item).map((s) => s.login + s.people);
-  const version = [item.latest, item.signals.length, stars, pictureUrl, websiteUrl, ...sources].join();
+  const { logins, isFar } = sourcesOf(item);
+  const version = [item.latest, item.signals.length, stars, pictureUrl, websiteUrl, isFar, ...logins].join();
   const known = rows.get(item.repo.id);
   if (known?.version === version) {
     known.row.classList.remove('fresh'); // only fade in the first time

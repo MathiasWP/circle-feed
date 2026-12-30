@@ -1,6 +1,6 @@
 // Fetches news from the circle and stores it. One sync runs at a time, across tabs too.
 
-import type { Size } from './circle.ts';
+import { SCOUTS, type Size } from './circle.ts';
 import { ASK, getActivity, getFollowing, getMyStars, GitHubError, setWaitListener, takeUsage, type Ask } from './github.ts';
 import type { PersonRecord, Store } from './store.ts';
 
@@ -32,11 +32,13 @@ const IDLE: SyncStatus = {
   running: false, quiet: false, step: '', done: 0, total: 0, progress: 0, checked: 0, waiting: false, error: null,
 };
 
-/** Where each step starts and ends on the progress bar. Most of the time goes to the last one. */
+/** Where each step starts and ends on the progress bar. The last two run in the background. */
 const STEPS = {
-  'Checking your picks': [0, 0.15],
-  'Finding people': [0.15, 0.25],
-  'Checking people they follow': [0.25, 1],
+  'Checking your picks': [0, 0.1],
+  'Finding people': [0.1, 0.2],
+  'Reading your circle': [0.2, 1],
+  'Asking your circle': [1, 1],
+  'Reading who they found': [1, 1],
 } as const;
 
 /** Runs the work unless another tab is already doing it. */
@@ -78,7 +80,8 @@ export class Sync {
     const isDue =
       this.#store.picksToExpand(now - 24 * HOUR).length ||
       this.#store.peopleToSync(now - picks, 'picks').length ||
-      this.#store.peopleToSync(now - circle, this.#size(), this.#wantsReleases()).length;
+      this.#store.peopleToSync(now - circle, this.#size(), this.#wantsReleases()).length ||
+      this.#store.scoutsToExpand(now - 7 * 24 * HOUR, this.#size()).length;
     if (isDue && !this.status.running && now > this.#store.pausedUntil) await this.#start(quiet);
   }
 
@@ -132,10 +135,26 @@ export class Sync {
       }),
     ]);
 
+    await this.#readCircle('Reading your circle', now - patience.circle);
+
+    // Now that the best of them are known, see who they follow. The feed is ready to read by
+    // now, so this part stays in the background.
+    this.#update({ quiet: true });
+    const scouts = this.#store.scoutsToExpand(now - 7 * 24 * HOUR, this.#size());
+    this.#begin('Asking your circle', scouts.length);
+    await this.#sideBySide(scouts, () => 1, async ([login]) => {
+      const following = await getFollowing(login, SCOUTS.follows);
+      await this.#store.saveFollowing(login, following, now, SCOUTS.follows);
+      this.#advance(1);
+    });
+    await this.#readCircle('Reading who they found', now - patience.circle);
+  }
+
+  async #readCircle(step: keyof typeof STEPS, syncedBefore: number) {
     const crowd = this.#store
-      .peopleToSync(now - patience.circle, this.#size(), releases)
+      .peopleToSync(syncedBefore, this.#size(), this.#wantsReleases())
       .filter((p) => !this.#store.isPick(p.key));
-    this.#begin('Checking people they follow', crowd.length);
+    this.#begin(step, crowd.length);
     // Groups grow while GitHub answers quickly and shrink when it doesn't.
     let size = 6;
     await this.#sideBySide(crowd, () => size, async (group) => {

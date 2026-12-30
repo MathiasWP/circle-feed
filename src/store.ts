@@ -1,6 +1,6 @@
 // Everything the app knows, held in memory and saved to the browser's database.
 
-import { habits, READ_FACTOR, SIZES, taste, trust, value, type Size, type Star } from './circle.ts';
+import { habits, READ_FACTOR, SCOUTS, SIZES, taste, trust, value, type Known, type Size, type Star } from './circle.ts';
 import type { Database } from './db.ts';
 import type { Activity, EventKind, Person, Repo, Usage } from './github.ts';
 
@@ -14,6 +14,7 @@ export interface PersonRecord extends Person {
   follows: string[]; // keys of the people they follow, only read for picks
   problem: string | null;
   followingSyncedAt: number;
+  followsRead?: number; // at most this many of their follows were read. Missing means plenty
   activitySyncedAt: number;
   hasReleases?: boolean; // read while releases were wanted
   events: { kind: EventKind; at: string; detail: string | null; repoId: string }[];
@@ -46,19 +47,22 @@ export interface Signal {
   isPick: boolean;
   weight: number; // how much this person counts, where a pick is 1
   via: string[]; // the picks who led here: the ones following this person, or the pick itself
+  isFar: boolean; // no pick follows them, but several in your circle do
   repo: Repo;
 }
 
-/** Someone your picks follow, and why they rank where they do. */
+/** Someone around your picks, and why they rank where they do. */
 export interface Friend {
   person: PersonRecord;
-  followedBy: PersonRecord[];
+  followedBy: PersonRecord[]; // your picks
+  scouts: PersonRecord[]; // people in your circle who led to them, when no pick follows them
   shared: number; // stars in common with you and your picks
   trust: number;
   value: number;
 }
 
 const toKey = (login: string) => login.toLowerCase();
+const byValue = (a: Friend, b: Friend) => b.value - a.value || (a.person.key < b.person.key ? -1 : 1);
 
 export class Store {
   #db: Database;
@@ -143,52 +147,79 @@ export class Store {
     await this.#db.save({ people: saved, meta: this.#meta });
   }
 
-  /** Everyone your picks follow, most valuable first. See circle.ts for how. */
+  /** Everyone around your picks, most valuable first. See circle.ts for how. */
   getFriends(): Friend[] {
     if (this.#friends) return this.#friends;
-    const picks = this.getPicks();
     const skip = new Set([...this.#meta.picks, ...(this.#meta.hidden ?? [])]);
-    const followedBy = new Map<string, PersonRecord[]>();
-    for (const pick of picks) {
-      for (const key of pick.follows) {
+    const judge = this.#makeJudge();
+
+    const near = [...this.#followedBy(this.getPicks(), skip)].flatMap(([key, followedBy]) => {
+      const votes = followedBy.map(({ following }) => ({ following }));
+      return judge(key, { votes }, followedBy, []);
+    });
+    near.sort(byValue);
+
+    const scouts = near.slice(0, SCOUTS.count);
+    const say = new Map(scouts.map((s) => [s.person.key, 0.3 + 0.7 * (s.value / (scouts[0].value || 1))]));
+    for (const friend of near) skip.add(friend.person.key);
+    const far = [...this.#followedBy(scouts.map((s) => s.person), skip)].flatMap(([key, by]) => {
+      if (by.length < SCOUTS.agree) return [];
+      const votes = by.map(({ following, key }) => ({ following, weight: say.get(key) }));
+      const picks = this.getPicks().filter((pick) => by.some((scout) => pick.follows.includes(scout.key)));
+      return judge(key, { votes, isFar: true }, picks, by);
+    });
+
+    this.#friends = [...near, ...far].sort(byValue);
+    return this.#friends;
+  }
+
+  /** Who each person is followed by, among the given people. */
+  #followedBy(people: PersonRecord[], skip: Set<string>) {
+    const result = new Map<string, PersonRecord[]>();
+    for (const person of people) {
+      for (const key of person.follows) {
         if (skip.has(key)) continue;
-        const list = followedBy.get(key);
-        if (list) list.push(pick);
-        else followedBy.set(key, [pick]);
+        const list = result.get(key);
+        if (list) list.push(person);
+        else result.set(key, [person]);
       }
     }
+    return result;
+  }
 
+  /** Prepares what everyone is compared with: the taste of you and your picks. */
+  #makeJudge() {
+    const picks = this.getPicks();
     const liked = new Map<string, number>();
     const like = (id: string, weight: number) => liked.set(id, (liked.get(id) ?? 0) + weight);
     for (const pick of picks) for (const e of pick.events) if (e.kind === 'star') like(e.repoId, 1);
     for (const id of this.#meta.myStars?.ids ?? []) like(id, 2);
 
-    const now = Date.now();
-    const judged = [...followedBy].flatMap(([key, by]) => {
-      const person = this.#people.get(key);
-      if (!person) return [];
-      const stars: Star[] = person.events.flatMap((e) => {
+    const starsOf = (person: PersonRecord): Star[] =>
+      person.events.flatMap((e) => {
         const repo = e.kind === 'star' && this.#repos.get(e.repoId);
         return repo ? [{ at: e.at, repo }] : [];
       });
-      return {
-        person,
-        followedBy: by,
-        trust: trust({ votes: by.map((p) => p.following), followers: person.followers, starCount: person.starCount }),
-        taste: taste(stars, liked),
-        // Not read yet: assume the middle, so they neither lead nor fall behind.
-        habits: person.activitySyncedAt ? habits(stars, now) : 0.5,
-      };
-    });
 
-    const tastes = judged.map((j) => j.taste.score).filter(Boolean);
+    // Only from people your picks follow, so finding others doesn't reshuffle them.
+    const nearby = new Set(picks.flatMap((pick) => pick.follows));
+    const tastes = [...nearby].flatMap((key) => {
+      const person = this.#people.get(key);
+      return (person?.events.length && taste(starsOf(person), liked).score) || [];
+    });
     const typical = tastes.reduce((sum, t) => sum + t, 0) / (tastes.length || 1) || 1;
-    this.#friends = judged
-      .map(({ person, followedBy, trust, taste, habits }) => ({
-        person, followedBy, trust, shared: taste.shared, value: value(trust, taste.score, typical, habits),
-      }))
-      .sort((a, b) => b.value - a.value || (a.person.key < b.person.key ? -1 : 1));
-    return this.#friends;
+    const now = Date.now();
+
+    return (key: string, known: Known, followedBy: PersonRecord[], scouts: PersonRecord[]): Friend[] => {
+      const person = this.#people.get(key);
+      if (!person) return [];
+      const stars = starsOf(person);
+      const { shared, score } = taste(stars, liked);
+      const trusted = trust({ ...known, followers: person.followers, starCount: person.starCount });
+      // Not read yet: assume the middle, so they neither lead nor fall behind.
+      const habit = person.activitySyncedAt ? habits(stars, now) : 0.5;
+      return [{ person, followedBy, scouts, shared, trust: trusted, value: value(trusted, score, typical, habit) }];
+    };
   }
 
   /** The friends who make it into a circle of this size. */
@@ -218,7 +249,18 @@ export class Store {
   }
 
   picksToExpand(syncedBefore: number): string[] {
-    return this.getPicks().filter((p) => p.followingSyncedAt < syncedBefore).map((p) => p.login);
+    // A scout who became a pick has had only some of their follows read.
+    const isPartial = (p: PersonRecord) => p.followsRead !== undefined && p.followsRead < (p.following ?? 0) && p.followsRead <= SCOUTS.follows;
+    return this.getPicks().filter((p) => p.followingSyncedAt < syncedBefore || isPartial(p)).map((p) => p.login);
+  }
+
+  /** The best people your picks follow, whose own follows haven't been read lately. */
+  scoutsToExpand(syncedBefore: number, size: Size): string[] {
+    return this.getFriends()
+      .filter((f) => !f.scouts.length)
+      .slice(0, Math.min(SCOUTS.count, SIZES[size]))
+      .filter((f) => f.person.followingSyncedAt < syncedBefore)
+      .map((f) => f.person.login);
   }
 
   /**
@@ -235,7 +277,7 @@ export class Store {
     );
   }
 
-  async saveFollowing(login: string, result: { total: number; people: Person[] } | null, now: number) {
+  async saveFollowing(login: string, result: { total: number; people: Person[] } | null, now: number, followsRead?: number) {
     const person = this.#people.get(toKey(login));
     if (!person) return;
     const changed = (result?.people ?? []).map((p) => this.#remember(p));
@@ -243,9 +285,10 @@ export class Store {
       ? {
           ...this.#people.get(person.key)!,
           following: result.total,
-          follows: changed.map((p) => p.key),
+          follows: [...new Set(changed.map((p) => p.key))], // pages can overlap
           problem: null,
           followingSyncedAt: now,
+          followsRead,
         }
       : { ...person, problem: 'GitHub can no longer find this user', followingSyncedAt: now };
     this.#people.set(person.key, updated);
@@ -293,6 +336,8 @@ export class Store {
   async tidy() {
     const keep = new Set(this.#meta.picks);
     for (const pick of this.getPicks()) for (const key of pick.follows) keep.add(key);
+    for (const friend of this.getFriends()) keep.add(friend.person.key);
+    for (const key of this.#meta.hidden ?? []) keep.add(key);
     const removePeople = [...this.#people.keys()].filter((key) => !keep.has(key));
     for (const key of removePeople) this.#people.delete(key);
 
@@ -308,19 +353,19 @@ export class Store {
     const circle = this.getCircle(options.size);
     const best = circle[0]?.value || 1;
     const members = [
-      ...this.getPicks().map((person) => ({ person, isPick: true, weight: 1, via: [person.login] })),
+      ...this.getPicks().map((person) => ({ person, isPick: true, isFar: false, weight: 1, via: [person.login] })),
       // The best friend counts almost as much as a pick, the last one about a quarter.
-      ...circle.map(({ person, value, followedBy }) => ({
-        person, isPick: false, weight: 0.25 + 0.65 * (value / best), via: followedBy.map((pick) => pick.login),
+      ...circle.map(({ person, value, followedBy, scouts }) => ({
+        person, isPick: false, isFar: scouts.length > 0, weight: 0.25 + 0.65 * (value / best), via: followedBy.map((pick) => pick.login),
       })),
     ];
 
     const signals: Signal[] = [];
-    for (const { person, isPick, weight, via } of members) {
+    for (const { person, isPick, isFar, weight, via } of members) {
       for (const { kind, at, detail, repoId } of person.events) {
         if (at < options.since) continue;
         const repo = this.#repos.get(repoId);
-        if (repo) signals.push({ kind, at, detail, person, isPick, weight, via, repo });
+        if (repo) signals.push({ kind, at, detail, person, isPick, isFar, weight, via, repo });
       }
     }
     return signals;
